@@ -12,3 +12,15 @@ sitedriver schema > manifest.json     # JSON Schema of the manifest for editors 
 Status: manifest format, SDK argument types and checks. Next is the runtime (QuickJS sandbox, HTTP, journal, replay), then the browser host calls over CDP. See `examples/`.
 
 MIT licensed.
+
+## Browser
+
+`ctx.goto` and `ctx.page_fetch` run in a real Chrome (crate `sitedriver-browser`), started on the first browser call of a run. Configuration comes from the environment:
+
+| Variable | Default |
+|---|---|
+| `SITEDRIVER_CHROME` | first of google-chrome-stable, google-chrome, chromium, chromium-browser, brave on PATH |
+| `SITEDRIVER_PROFILE` | `~/.cache/sitedriver/browser-profile`, or `browser-profile-<proxy>` per proxy |
+| `SITEDRIVER_PROXY` | none |
+| `SITEDRIVER_DISPLAY` | `:99` (an Xvfb screen, headless runs fail Cloudflare) |
+| `SITEDRIVER_LANG` | `de-DE` |
