@@ -48,7 +48,7 @@ pub fn date(v: &Value) -> Option<String> {
             .or_else(|| chrono::NaiveDate::parse_from_str(x.get(..10)?, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0).map(|d| d.and_utc())),
         _ => None,
     };
-    parsed.map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    parsed.map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
 }
 
 /// Country name or code to ISO 3166 alpha 2.

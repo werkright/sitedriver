@@ -8,7 +8,7 @@ use crate::spec::{Decode, Request, Rules};
 use rquickjs::prelude::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Object, Promise};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,17 +94,40 @@ impl Failure {
 }
 
 /// The host side of one run: the HTTP client, the journal and what the flow emitted.
+/// Spaces live requests of every run that shares it to the manifest's `requests_per_minute`.
+pub struct Pacer {
+    gap: Duration,
+    next: Cell<Instant>,
+}
+
+impl Pacer {
+    pub fn new(requests_per_minute: Option<u32>) -> Rc<Self> {
+        let gap = requests_per_minute.filter(|r| *r > 0).map_or(Duration::ZERO, |r| Duration::from_secs(60) / r);
+        Rc::new(Self { gap, next: Cell::new(Instant::now()) })
+    }
+
+    async fn turn(&self) {
+        let now = Instant::now();
+        let at = self.next.get().max(now);
+        self.next.set(at + self.gap);
+        if at > now {
+            tokio::time::sleep(at - now).await;
+        }
+    }
+}
+
 pub struct Host {
     client: reqwest::Client,
+    pacer: Rc<Pacer>,
     base_url: Option<String>,
     journal: Journal,
     records: RefCell<Vec<(String, Value)>>,
 }
 
 impl Host {
-    pub fn new(client: reqwest::Client, base_url: Option<String>, replay: Option<Vec<Entry>>) -> Rc<Self> {
+    pub fn new(client: reqwest::Client, pacer: Rc<Pacer>, base_url: Option<String>, replay: Option<Vec<Entry>>) -> Rc<Self> {
         let journal = replay.map_or_else(Journal::default, Journal::replaying);
-        Rc::new(Self { client, base_url, journal, records: RefCell::default() })
+        Rc::new(Self { client, pacer, base_url, journal, records: RefCell::default() })
     }
 
     async fn http(&self, args: String) -> String {
@@ -131,6 +154,9 @@ impl Host {
         if rules.gone.contains(&status) {
             return envelope_err("Gone", &format!("{} answered {status}", req.url));
         }
+        if status >= 400 && !rules.ignore.contains(&status) {
+            return envelope_err("HttpStatus", &format!("{} answered {status}", req.url));
+        }
         decorate(raw["ok"].clone(), req.decode).to_string()
     }
 
@@ -141,10 +167,12 @@ impl Host {
             _ => req.url.clone(),
         };
         let mut last = Value::Null;
+        let mut wait = Duration::ZERO;
         for attempt in 0..4u32 {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt))).await;
+                tokio::time::sleep(wait).await;
             }
+            self.pacer.turn().await;
             let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes()).unwrap_or(reqwest::Method::GET);
             let mut b = self.client.request(method, &url).query(&req.query.iter().collect::<Vec<_>>());
             for (k, v) in &req.headers {
@@ -163,12 +191,18 @@ impl Host {
                     let headers: serde_json::Map<String, Value> =
                         res.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_string(), Value::String(v.to_str().ok()?.to_string())))).collect();
                     let text = res.text().await.unwrap_or_default();
+                    let limited = (status == 429 && !rules.ignore.contains(&status)) || rules.rate_limited.contains(&status);
+                    let backoff = if limited { 15 * u64::from(attempt + 1) } else { 1 << attempt };
+                    wait = Duration::from_secs(headers.get("retry-after").and_then(Value::as_str).and_then(|v| v.parse().ok()).unwrap_or(backoff).min(120));
                     last = json!({ "ok": { "status": status, "headers": headers, "text": text } });
-                    if !(rules.retry.contains(&status) || rules.rate_limited.contains(&status)) {
+                    if !(limited || rules.retry.contains(&status)) {
                         return last;
                     }
                 }
-                Err(e) => last = json!({ "error": format!("{url}: {e}"), "kind": "NetworkError" }),
+                Err(e) => {
+                    wait = Duration::from_secs(1 << attempt);
+                    last = json!({ "error": format!("{url}: {e}"), "kind": "NetworkError" });
+                }
             }
         }
         last

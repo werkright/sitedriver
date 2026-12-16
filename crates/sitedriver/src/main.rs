@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sitedriver::journal::Entry;
-use sitedriver::runtime::{self, Host, Limits};
+use sitedriver::runtime::{self, Host, Limits, Pacer};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -127,6 +127,7 @@ async fn run(
 
     let client = reqwest::Client::builder().user_agent("sitedriver").timeout(std::time::Duration::from_secs(30)).gzip(true).build()?;
     let base = manifest.urls.get("home").cloned();
+    let pacer = Pacer::new(manifest.limits.as_ref().and_then(|l| l.requests_per_minute));
     let mut sink: Box<dyn Write> = match &out {
         Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p)?)),
         None => Box::new(std::io::stdout().lock()),
@@ -137,7 +138,7 @@ async fn run(
     let started = Instant::now();
     let (mut records, mut gone, mut failed) = (0usize, 0usize, 0usize);
     for (scope, arg) in &args {
-        let host = Host::new(client.clone(), base.clone(), recorded.as_ref().map(|r| r.entries.clone()));
+        let host = Host::new(client.clone(), pacer.clone(), base.clone(), recorded.as_ref().map(|r| r.entries.clone()));
         let outcome = runtime::run(&code, &flow, arg, host, &Limits::default()).await?;
         for (kind, record) in &outcome.records {
             writeln!(sink, "{}", json!({ "scope": scope, "type": kind, "record": record }))?;

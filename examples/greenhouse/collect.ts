@@ -1,5 +1,6 @@
 export async function collect(ctx: Ctx, tenant: Tenant) {
-  const res = await ctx.http({ url: `https://boards-api.greenhouse.io/v1/boards/${tenant.slug}/jobs?content=true` }, { gone: [404] });
+  const res = await ctx.http({ url: `https://boards-api.greenhouse.io/v1/boards/${tenant.slug}/jobs?content=true` }, { gone: [404, 410] });
+  if (!Array.isArray(res.json?.jobs)) ctx.gone(`${tenant.slug} has no Greenhouse board`);
   for (const j of res.json.jobs) {
     ctx.emit("job", {
       external_id: String(j.id),
