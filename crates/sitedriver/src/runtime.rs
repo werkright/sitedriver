@@ -1,0 +1,315 @@
+//! Runs one flow in QuickJS. SES lockdown freezes the intrinsics, the flow is evaluated in a Compartment with no
+//! globals, and the only object it receives is a hardened `ctx` whose functions are the host calls below. Every
+//! effect is journaled; in replay the journal answers instead of the network and the clock.
+
+use crate::helpers;
+use crate::journal::{Entry, Journal};
+use crate::spec::{Decode, Request, Rules};
+use rquickjs::prelude::Async;
+use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Object, Promise};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const SES: &str = include_str!("../vendor/ses-2.4.1.umd.min.js");
+
+/// Runs inside the start compartment after lockdown. Builds `ctx` from the raw host functions, then removes them
+/// from the global object so flow code can only reach the host through `ctx`.
+const PRELUDE: &str = r#"
+lockdown({ errorTaming: 'unsafe', consoleTaming: 'unsafe', overrideTaming: 'severe', stackFiltering: 'verbose' });
+const host = globalThis.__host;
+delete globalThis.__host;
+const unwrap = (raw) => {
+  const r = JSON.parse(raw);
+  if (r.error !== undefined) { const e = new Error(r.error); e.name = r.kind || 'HostError'; throw e; }
+  return r.ok;
+};
+const call = async (name, args) => unwrap(await host[name](JSON.stringify(args === undefined ? null : args)));
+const callSync = (name, args) => unwrap(host[name](JSON.stringify(args === undefined ? null : args)));
+const ctx = harden({
+  http: (req, rules) => call('http', { req: typeof req === 'string' ? { url: req } : req, rules: rules || {} }),
+  emit: (type, record) => { callSync('emit', { type, record }); },
+  log: (...parts) => { callSync('log', parts.map(String).join(' ')); },
+  now: () => call('now'),
+  random: () => call('random'),
+  sleep: (ms) => call('sleep', ms),
+  html: (s) => callSync('html', s == null ? '' : String(s)),
+  iso: (s) => callSync('iso', s == null ? '' : String(s)),
+  date: (v) => callSync('date', v === undefined ? null : v),
+  pay: (min, max, currency, period) => callSync('pay', { min, max, currency, period }),
+  workplace: (remote, hybrid, onsite) => callSync('workplace', { remote, hybrid, onsite }),
+  list: (x) => (x == null ? [] : Array.isArray(x) ? x : [x]),
+  gone: (message) => { const e = new Error(message || 'gone'); e.name = 'Gone'; throw e; },
+});
+globalThis.__run = async (code, flow, arg) => {
+  try {
+    const compartment = new Compartment({ __options__: true, globals: {} });
+    const factory = compartment.evaluate('(function (module, exports) {\n' + code + '\n})');
+    const module = { exports: {} };
+    factory(module, module.exports);
+    const fn = module.exports[flow];
+    if (typeof fn !== 'function') throw new Error('the flow file exports no function named ' + flow);
+    const out = await fn(ctx, JSON.parse(arg));
+    return JSON.stringify({ ok: out === undefined ? null : out });
+  } catch (e) {
+    return JSON.stringify({ error: String((e && e.message) || e), kind: (e && e.name) || 'Error', stack: (e && e.stack) || '' });
+  }
+};
+"#;
+
+pub struct Limits {
+    pub time: Duration,
+    pub memory_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { time: Duration::from_secs(120), memory_bytes: 128 << 20 }
+    }
+}
+
+/// What one flow run produced.
+pub struct Outcome {
+    pub records: Vec<(String, Value)>,
+    pub journal: Vec<Entry>,
+    /// The flow's return value, or how it failed. A `Gone` failure means the board or page no longer exists.
+    pub result: Result<Value, Failure>,
+    /// Replay only: journal entries the flow never reached.
+    pub unused: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Failure {
+    pub kind: String,
+    pub message: String,
+}
+
+impl Failure {
+    pub fn is_gone(&self) -> bool {
+        self.kind == "Gone"
+    }
+}
+
+/// The host side of one run: the HTTP client, the journal and what the flow emitted.
+pub struct Host {
+    client: reqwest::Client,
+    base_url: Option<String>,
+    journal: Journal,
+    records: RefCell<Vec<(String, Value)>>,
+}
+
+impl Host {
+    pub fn new(client: reqwest::Client, base_url: Option<String>, replay: Option<Vec<Entry>>) -> Rc<Self> {
+        let journal = replay.map_or_else(Journal::default, Journal::replaying);
+        Rc::new(Self { client, base_url, journal, records: RefCell::default() })
+    }
+
+    async fn http(&self, args: String) -> String {
+        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+        let (req, rules) = match (serde_json::from_value::<Request>(args["req"].clone()), serde_json::from_value::<Rules>(args["rules"].clone())) {
+            (Ok(req), Ok(rules)) => (req, rules),
+            (Err(e), _) | (_, Err(e)) => return envelope_err("TypeError", &format!("ctx.http: {e}")),
+        };
+        let raw = if self.journal.is_replay() {
+            match self.journal.next("http", &args) {
+                Ok(raw) => raw,
+                Err(e) => return envelope_err("ReplayMismatch", &e),
+            }
+        } else {
+            let started = Instant::now();
+            let raw = self.send(&req, &rules).await;
+            self.journal.push("http", args, raw.clone(), started.elapsed().as_millis() as u64);
+            raw
+        };
+        if raw.get("error").is_some() {
+            return raw.to_string();
+        }
+        let status = raw["ok"]["status"].as_u64().unwrap_or(0) as u16;
+        if rules.gone.contains(&status) {
+            return envelope_err("Gone", &format!("{} answered {status}", req.url));
+        }
+        decorate(raw["ok"].clone(), req.decode).to_string()
+    }
+
+    /// Sends a request, retrying network errors and the rule's retry and rate limit statuses with backoff.
+    async fn send(&self, req: &Request, rules: &Rules) -> Value {
+        let url = match (&self.base_url, req.url.starts_with('/')) {
+            (Some(base), true) => format!("{}{}", base.trim_end_matches('/'), req.url),
+            _ => req.url.clone(),
+        };
+        let mut last = Value::Null;
+        for attempt in 0..4u32 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(500 * 2u64.pow(attempt))).await;
+            }
+            let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes()).unwrap_or(reqwest::Method::GET);
+            let mut b = self.client.request(method, &url).query(&req.query.iter().collect::<Vec<_>>());
+            for (k, v) in &req.headers {
+                b = b.header(k, v);
+            }
+            if let Some(j) = &req.json {
+                b = b.json(j);
+            } else if let Some(f) = &req.form {
+                b = b.form(f);
+            } else if let Some(body) = &req.body {
+                b = b.body(body.clone());
+            }
+            match b.send().await {
+                Ok(res) => {
+                    let status = res.status().as_u16();
+                    let headers: serde_json::Map<String, Value> =
+                        res.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_string(), Value::String(v.to_str().ok()?.to_string())))).collect();
+                    let text = res.text().await.unwrap_or_default();
+                    last = json!({ "ok": { "status": status, "headers": headers, "text": text } });
+                    if !(rules.retry.contains(&status) || rules.rate_limited.contains(&status)) {
+                        return last;
+                    }
+                }
+                Err(e) => last = json!({ "error": format!("{url}: {e}"), "kind": "NetworkError" }),
+            }
+        }
+        last
+    }
+
+    fn emit(&self, args: String) -> String {
+        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+        let kind = args["type"].as_str().unwrap_or_default().to_string();
+        if kind.is_empty() || !args["record"].is_object() {
+            return envelope_err("TypeError", "ctx.emit(type, record) needs a type name and an object");
+        }
+        let record = if kind == "job" { tidy(args["record"].clone()) } else { args["record"].clone() };
+        self.records.borrow_mut().push((kind, record));
+        // In replay the recorded output is the expectation, so a parser change that alters a record fails too.
+        if self.journal.is_replay() {
+            return match self.journal.next("emit", &args) {
+                Ok(raw) => raw.to_string(),
+                Err(e) => envelope_err("ReplayMismatch", &e),
+            };
+        }
+        self.journal.push("emit", args, json!({ "ok": null }), 0);
+        envelope_ok(Value::Null)
+    }
+
+    /// The clock and randomness: recorded live, answered from the journal in replay.
+    fn effect(&self, call: &str, args: Value, live: impl FnOnce() -> Value) -> String {
+        if self.journal.is_replay() {
+            return match self.journal.next(call, &args) {
+                Ok(raw) => raw.to_string(),
+                Err(e) => envelope_err("ReplayMismatch", &e),
+            };
+        }
+        let raw = json!({ "ok": live() });
+        self.journal.push(call, args, raw.clone(), 0);
+        raw.to_string()
+    }
+}
+
+/// Job records get the same hygiene whatever the flow does: strings trimmed, empty strings and nulls dropped.
+fn tidy(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(s.trim().to_string()),
+        Value::Array(items) => Value::Array(items.into_iter().map(tidy).filter(|x| !matches!(x, Value::String(s) if s.is_empty()) && !x.is_null()).collect()),
+        Value::Object(map) => Value::Object(map.into_iter().map(|(k, x)| (k, tidy(x))).filter(|(_, x)| !matches!(x, Value::String(s) if s.is_empty()) && !x.is_null()).collect()),
+        other => other,
+    }
+}
+
+fn decorate(mut res: Value, decode: Decode) -> Value {
+    let text = res["text"].as_str().unwrap_or_default().to_string();
+    match decode {
+        Decode::Json => res["json"] = serde_json::from_str(&text).unwrap_or(Value::Null),
+        Decode::Xml | Decode::Rss => res["xml"] = crate::xml::to_json(&text).unwrap_or(Value::Null),
+        Decode::Html | Decode::Text => {}
+    }
+    envelope_ok(res).parse().unwrap_or(Value::Null)
+}
+
+fn envelope_ok(v: Value) -> String {
+    json!({ "ok": v }).to_string()
+}
+
+fn envelope_err(kind: &str, message: &str) -> String {
+    json!({ "error": message, "kind": kind }).to_string()
+}
+
+fn pure(f: impl Fn(Value) -> Value + 'static) -> impl Fn(String) -> String + 'static {
+    move |args: String| envelope_ok(f(serde_json::from_str(&args).unwrap_or(Value::Null)))
+}
+
+/// Run `flow` from a CommonJS bundle `code` with `arg` (the tenant or the inputs).
+pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &Limits) -> anyhow::Result<Outcome> {
+    let rt = AsyncRuntime::new()?;
+    rt.set_memory_limit(limits.memory_bytes).await;
+    rt.set_max_stack_size(1 << 20).await;
+    let deadline_ms = Arc::new(AtomicU64::new(now_ms() + limits.time.as_millis() as u64));
+    let deadline = deadline_ms.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || now_ms() > deadline.load(Ordering::Relaxed)))).await;
+    let context = AsyncContext::full(&rt).await?;
+
+    let code = code.to_string();
+    let flow = flow.to_string();
+    let arg = arg.to_string();
+    let h = host.clone();
+    let run = context.async_with(async |ctx| {
+        let setup = || -> rquickjs::Result<()> {
+            ctx.eval::<(), _>("globalThis.console = { log() {}, info() {}, warn() {}, error() {}, debug() {} };")?;
+            ctx.eval::<(), _>(SES)?;
+            let raw = Object::new(ctx.clone())?;
+            let hh = h.clone();
+            raw.set("http", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.http(args).await } }))?)?;
+            let hh = h.clone();
+            raw.set("emit", Function::new(ctx.clone(), move |args: String| hh.emit(args))?)?;
+            raw.set("log", Function::new(ctx.clone(), |args: String| { eprintln!("flow: {}", serde_json::from_str::<String>(&args).unwrap_or(args)); envelope_ok(Value::Null) })?)?;
+            let hh = h.clone();
+            raw.set("now", Function::new(ctx.clone(), Async(move |_: String| { let hh = hh.clone(); async move { hh.effect("now", Value::Null, || json!(now_ms())) } }))?)?;
+            let hh = h.clone();
+            raw.set("random", Function::new(ctx.clone(), Async(move |_: String| { let hh = hh.clone(); async move { hh.effect("random", Value::Null, || json!(fastrand::f64())) } }))?)?;
+            let hh = h.clone();
+            raw.set("sleep", Function::new(ctx.clone(), Async(move |args: String| {
+                let hh = hh.clone();
+                async move {
+                    let ms = serde_json::from_str::<u64>(&args).unwrap_or(0).min(60_000);
+                    if !hh.journal.is_replay() {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    hh.effect("sleep", json!(ms), || Value::Null)
+                }
+            }))?)?;
+            raw.set("html", Function::new(ctx.clone(), pure(|v| json!(helpers::html(v.as_str().unwrap_or_default())))))?;
+            raw.set("iso", Function::new(ctx.clone(), pure(|v| json!(helpers::iso(v.as_str().unwrap_or_default())))))?;
+            raw.set("date", Function::new(ctx.clone(), pure(|v| json!(helpers::date(&v)))))?;
+            raw.set("pay", Function::new(ctx.clone(), pure(|v| helpers::pay(&v["min"], &v["max"], &v["currency"], &v["period"]))))?;
+            raw.set("workplace", Function::new(ctx.clone(), pure(|v| json!(helpers::workplace(v["remote"].as_bool(), v["hybrid"].as_bool(), v["onsite"].as_bool())))))?;
+            ctx.globals().set("__host", raw)?;
+            ctx.eval::<(), _>(PRELUDE)?;
+            Ok(())
+        };
+        if let Err(e) = setup().catch(&ctx) {
+            return Err(anyhow::anyhow!("engine setup failed: {e}"));
+        }
+        let runner: Function = ctx.globals().get("__run").map_err(|e| anyhow::anyhow!("{e}"))?;
+        let promise: Promise = runner.call((code, flow, arg)).catch(&ctx).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let out: String = promise.into_future::<String>().await.catch(&ctx).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok::<String, anyhow::Error>(out)
+    });
+    let out: String = match tokio::time::timeout(limits.time, run).await {
+        Ok(Ok(Ok(out))) => out,
+        Ok(Ok(Err(e))) => json!({ "error": e.to_string(), "kind": "EngineError" }).to_string(),
+        Ok(Err(e)) => json!({ "error": e.to_string(), "kind": "EngineError" }).to_string(),
+        Err(_) => json!({ "error": format!("flow exceeded {:?}", limits.time), "kind": "Timeout" }).to_string(),
+    };
+    let _ = rt.idle().await;
+    let parsed: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
+    let result = match parsed.get("error") {
+        Some(err) => Err(Failure { kind: parsed["kind"].as_str().unwrap_or("Error").into(), message: err.as_str().unwrap_or_default().into() }),
+        None => Ok(parsed["ok"].clone()),
+    };
+    Ok(Outcome { records: host.records.borrow().clone(), journal: host.journal.entries(), result, unused: host.journal.leftover() })
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}

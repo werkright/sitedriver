@@ -1,0 +1,13 @@
+spec: sitedriver/v1
+version: 1
+sdk: 2026-12
+site: { name: Personio, kind: ats }
+source: { legal: low, interval_minutes: 720, max_drop: 0.5 }
+tenants: { file: companies.json, filter: { ats: personio } }
+limits: { requests_per_minute: 120 }
+flows:
+  collect:
+    file: collect.ts
+    emits: job
+health:
+  schedule: daily

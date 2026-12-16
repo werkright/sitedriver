@@ -3,7 +3,11 @@
 //! SDK argument types and the checks.
 
 pub mod check;
+pub mod helpers;
+pub mod journal;
+pub mod runtime;
 pub mod spec;
+pub mod xml;
 
 pub use check::{Problem, check};
 pub use spec::{FORMAT, Manifest};
