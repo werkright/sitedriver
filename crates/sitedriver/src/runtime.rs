@@ -155,9 +155,25 @@ pub struct Shared {
     pub base_url: Option<String>,
     pub records: Rc<dyn Records>,
     pub browser: Option<Rc<dyn Browser>>,
+    /// The manifest's auth blocks, applied when a request names one.
+    pub auth: indexmap::IndexMap<String, crate::spec::Auth>,
 }
 
 impl Shared {
+    /// Adds a named auth block to a request. Secrets come from `SITEDRIVER_SECRET_<NAME>`, never from the spec.
+    fn authorize(&self, name: &str, b: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder, String> {
+        use crate::spec::Auth;
+        let auth = self.auth.get(name).ok_or_else(|| format!("no auth block named {name} in the manifest"))?;
+        Ok(match auth {
+            Auth::Basic { username, password } => b.basic_auth(secret(username)?, Some(secret(password)?)),
+            Auth::Bearer { token } => b.bearer_auth(secret(token)?),
+            Auth::ApiKey { header: Some(h), value, .. } => b.header(h.as_str(), secret(value)?),
+            Auth::ApiKey { query: Some(q), value, .. } => b.query(&[(q.as_str(), secret(value)?)]),
+            Auth::ApiKey { .. } => return Err(format!("auth {name} needs a header or a query name")),
+            Auth::Oauth2ClientCredentials { .. } | Auth::LoginFlow { .. } => return Err(format!("auth {name}: this auth type is not implemented yet")),
+        })
+    }
+
     fn browser(&self) -> Result<&Rc<dyn Browser>, String> {
         self.browser.as_ref().ok_or_else(|| "this host has no browser, ctx.goto and ctx.page_fetch are unavailable".to_string())
     }
@@ -298,6 +314,12 @@ impl Host {
             self.shared.pacer.turn().await;
             let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes()).unwrap_or(reqwest::Method::GET);
             let mut b = self.shared.client.request(method, &url).query(&req.query.iter().collect::<Vec<_>>());
+            if let Some(name) = &req.auth {
+                b = match self.shared.authorize(name, b) {
+                    Ok(b) => b,
+                    Err(e) => return json!({ "error": e, "kind": "AuthError" }),
+                };
+            }
             for (k, v) in &req.headers {
                 b = b.header(k, v);
             }
@@ -484,4 +506,22 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}").unwrap());
+
+/// Fills `{{ secrets.name }}` from the environment variable `SITEDRIVER_SECRET_NAME`.
+fn secret(template: &str) -> Result<String, String> {
+    let mut missing = None;
+    let out = SECRET.replace_all(template, |c: &regex::Captures| {
+        let var = format!("SITEDRIVER_SECRET_{}", c[1].to_uppercase());
+        std::env::var(&var).unwrap_or_else(|_| {
+            missing = Some(var);
+            String::new()
+        })
+    });
+    match missing {
+        Some(var) => Err(format!("{var} is not set")),
+        None => Ok(out.into_owned()),
+    }
 }

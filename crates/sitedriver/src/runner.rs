@@ -105,6 +105,7 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
         base_url: manifest.urls.get("home").cloned(),
         records: records_rules,
         browser,
+        auth: manifest.auth.clone(),
     });
     let mut sink: Box<dyn Write> = match &out {
         Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p)?)),

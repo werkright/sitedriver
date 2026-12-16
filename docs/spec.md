@@ -30,8 +30,8 @@ site:                         # free form identity
 urls:
   home: https://jobs.example.com     # relative request urls resolve against it
 
-auth:                         # planned: used by ctx.http({ auth: "api" }) and sign in checks
-  api: { type: bearer, token: "{{ secrets.api_token }}" }
+auth:                         # ctx.http({ auth: "api" }) adds it, secrets come from SITEDRIVER_SECRET_<NAME>
+  api: { type: bearer, token: "{{ secrets.api_token }}" }   # done: basic, bearer, api_key (header or query). planned: oauth2_client_credentials, login_flow
 
 source:                       # for collection flows
   legal: low                  # low, medium, high, your own classification
@@ -95,7 +95,7 @@ export async function collect(ctx: Ctx, tenant: Tenant) {
 
 Requests (done)
 
-- `http(request, rules?)`. Request fields: `method`, `url` (relative to `urls.home`), `headers`, `query`, `json`, `form`, `body`, `decode` (`json`, `xml`, `rss`, `html`, `text`). Returns `{ status, headers, text, json?, xml? }`, XML as a JSON tree (attributes as `@name`, text next to children as `#text`, repeated children as arrays). Rules: `gone: [404, 410]` ends the run as gone, `ignore: [...]` returns those statuses, `retry` and `rate_limited` retry with backoff, 429 is always treated as rate limited (honouring `retry-after`). Any other status of 400 or more fails the run. Network errors are retried. Responses are decoded by their declared charset.
+- `http(request, rules?)`. Request fields: `method`, `url` (relative to `urls.home`), `headers`, `query`, `json`, `form`, `body`, `auth` (a manifest auth block, its secrets never reach the journal), `decode` (`json`, `xml`, `rss`, `html`, `text`). Returns `{ status, headers, text, json?, xml? }`, XML as a JSON tree (attributes as `@name`, text next to children as `#text`, repeated children as arrays). Rules: `gone: [404, 410]` ends the run as gone, `ignore: [...]` returns those statuses, `retry` and `rate_limited` retry with backoff, 429 is always treated as rate limited (honouring `retry-after`). Any other status of 400 or more fails the run. Network errors are retried. Responses are decoded by their declared charset.
 - `page_fetch(request, rules?)`. The same request and rules, sent with `fetch` from inside the browser tab's current origin (isolated world), so the page's cookies, clearance and CSRF apply. Needs a `goto` on that site first.
 
 Browser (done: `goto`, `page_fetch`. Planned: everything else in this list)

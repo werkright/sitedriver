@@ -31,13 +31,13 @@ During development `run` bundles TypeScript flows with [bun](https://bun.sh).
 
 - The manifest format, its JSON Schema and checks.
 - The sandbox: SES lockdown, `ctx` the only global, time and memory limits per run.
-- `ctx.http` with status rules, retries, 429 backoff, charset decoding, JSON and XML decoding.
+- `ctx.http` with status rules, retries, 429 backoff, charset decoding, JSON and XML decoding, and auth blocks (basic, bearer, API key) whose secrets come from `SITEDRIVER_SECRET_<NAME>`.
 - `ctx.goto` and `ctx.page_fetch` in a real Chrome (feature `chrome`, on by default).
 - Records with app defined rules, `ctx.known` and `ctx.keep`, snapshot and delta sources.
 - Helpers for HTML text, CSS selection, dates, countries, currencies and pay.
 - Journals and strict offline replay, including emitted records.
 
-Planned: clicks, typing and uploads with real input events, human handoff, approval tokens and `final` for irreversible steps, dry runs, health checks, auth blocks. The full format is in [docs/spec.md](docs/spec.md).
+Planned: clicks, typing and uploads with real input events, human handoff, approval tokens and `final` for irreversible steps, dry runs, health checks, OAuth client credentials and login flows as auth. The full format is in [docs/spec.md](docs/spec.md).
 
 ## Browser
 
