@@ -151,7 +151,7 @@ pub fn currency_code(raw: &str) -> Option<String> {
 
 const EMPLOYMENT: &[(&str, &[&str])] = &[
     ("permanent", &["permanent", "festanstellung", "festangestellt", "unbefristet", "direct_hire", "direct hire", "perm", "employment", "pv"]),
-    ("temporary", &["temporary", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary_employment", "interim", "seasonal"]),
+    ("temporary", &["temporary", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary_employment", "interim", "seasonal", "fixed_term", "fixed-term"]),
     ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b"]),
     ("freelance", &["freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "self-employed"]),
     ("internship", &["internship", "intern", "praktikum"]),
@@ -165,6 +165,8 @@ const EMPLOYMENT: &[(&str, &[&str])] = &[
 pub fn employment(raw: &str) -> (String, Vec<String>) {
     let mut out: Vec<&str> = Vec::new();
     let mut unknown = Vec::new();
+    // Recruitee style codes join hours and contract, like fulltime_fixed_term.
+    let raw = raw.to_lowercase().replace("fulltime_", "fulltime,").replace("parttime_", "parttime,");
     for part in raw.split([',', '/', ';']).map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) {
         match EMPLOYMENT.iter().find(|(_, words)| words.contains(&part.as_str())) {
             Some((name, _)) if !out.contains(name) => out.push(name),
