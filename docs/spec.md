@@ -73,7 +73,7 @@ A manifest without flows is allowed (a site you only keep notes on), `check` war
 
 ## Flows
 
-A flow is an exported async function. The engine calls it with `ctx` and the tenant or the inputs. There is no `fetch`, no timer, no `Date` and no `Math.random` in the sandbox. sitedriver strips the types with oxc and turns top level `export`s into CommonJS, so a flow is one file without imports.
+A flow is an exported async function. The engine calls it with `ctx` and the tenant or the inputs. The sandbox is standard JavaScript minus what would make a replay differ: no `fetch`, no timers, no `Math.random`, and `Date.now()` and `new Date()` without arguments throw. `Date.parse`, `new Date(value)`, `Date.UTC` and `toISOString` work, the current time is `await ctx.now()` (epoch ms, journaled). `Intl` is not available. sitedriver strips the types with oxc and turns top level `export`s into CommonJS, so a flow is one file without imports.
 
 ```ts
 export async function collect(ctx: Ctx, tenant: Tenant) {
