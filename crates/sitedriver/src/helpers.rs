@@ -151,8 +151,8 @@ pub fn currency_code(raw: &str) -> Option<String> {
 const EMPLOYMENT: &[(&str, &[&str])] = &[
     ("permanent", &["permanent", "festanstellung", "festangestellt", "unbefristet", "direct_hire", "direct hire", "perm", "employment", "pv", "vast dienstverband", "vaste baan", "cdi", "indefinido", "contrato indefinido", "正社員"]),
     ("temporary", &["temporary", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary_employment", "interim", "seasonal", "fixed_term", "fixed-term", "cdd", "intérim", "uitzend", "temporal", "派遣", "契約社員"]),
-    ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b", "detachering", "opdracht", "mission", "freelance contract"]),
-    ("freelance", &["freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "self-employed", "zzp", "indépendant", "autónomo", "業務委託"]),
+    ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b", "detachering", "opdracht", "mission", "freelance contract", "consulting"]),
+    ("freelance", &["freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "self-employed", "zzp", "indépendant", "autónomo", "業務委託", "mission freelance"]),
     ("internship", &["internship", "intern", "praktikum", "stage", "stagiaire", "prácticas", "インターン"]),
     ("apprenticeship", &["apprenticeship", "ausbildung", "trainee"]),
     ("working_student", &["working_student", "working student", "werkstudent", "werkstudentin"]),
