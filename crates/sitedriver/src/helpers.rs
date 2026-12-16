@@ -13,13 +13,7 @@ static BEFORE_PUNCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" +([,.;:!?)
 static BLANK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
 
 pub fn decode(x: &str) -> String {
-    x.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&nbsp;", " ")
+    html_escape::decode_html_entities(x).into_owned()
 }
 
 /// Html (often entity encoded) to text that keeps paragraphs and lists, for rendering with pre-line.
@@ -51,36 +45,43 @@ pub fn date(v: &Value) -> Option<String> {
     parsed.map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
 }
 
-/// Country name or code to ISO 3166 alpha 2.
-pub fn iso(country: &str) -> Option<String> {
-    let v = country.trim();
-    if v.len() == 2 && v.chars().all(|c| c.is_ascii_alphabetic()) {
-        return Some(v.to_uppercase());
+static COUNTRIES: LazyLock<std::collections::HashMap<String, &'static str>> = LazyLock::new(|| {
+    let mut map = std::collections::HashMap::new();
+    for c in rust_iso3166::ALL {
+        map.insert(c.name.to_lowercase(), c.alpha2);
+        map.insert(c.alpha3.to_lowercase(), c.alpha2);
+        if let Some((short, _)) = c.name.split_once(" (") {
+            map.entry(short.to_lowercase()).or_insert(c.alpha2);
+        }
     }
-    let code = match v.to_lowercase().as_str() {
-        "germany" | "deutschland" => "DE",
-        "austria" | "österreich" => "AT",
-        "switzerland" | "schweiz" | "suisse" => "CH",
-        "liechtenstein" => "LI",
-        "netherlands" | "the netherlands" => "NL",
-        "belgium" => "BE",
-        "luxembourg" => "LU",
-        "france" => "FR",
-        "italy" => "IT",
-        "spain" => "ES",
-        "portugal" => "PT",
-        "ireland" => "IE",
-        "united kingdom" | "uk" => "GB",
-        "poland" => "PL",
-        "czechia" | "czech republic" => "CZ",
-        "sweden" => "SE",
-        "denmark" => "DK",
-        "norway" => "NO",
-        "finland" => "FI",
-        "united states" | "usa" | "united states of america" => "US",
-        _ => return None,
-    };
-    Some(code.into())
+    for (alias, code) in ALIASES {
+        map.insert((*alias).to_string(), *code);
+    }
+    map
+});
+
+/// Common English short forms and the German and Dutch names job boards use.
+const ALIASES: &[(&str, &str)] = &[
+    ("deutschland", "DE"), ("österreich", "AT"), ("oesterreich", "AT"), ("schweiz", "CH"), ("suisse", "CH"), ("svizzera", "CH"),
+    ("niederlande", "NL"), ("nederland", "NL"), ("the netherlands", "NL"), ("holland", "NL"), ("belgien", "BE"), ("belgië", "BE"),
+    ("luxemburg", "LU"), ("frankreich", "FR"), ("italien", "IT"), ("spanien", "ES"), ("polen", "PL"), ("tschechien", "CZ"),
+    ("czech republic", "CZ"), ("dänemark", "DK"), ("schweden", "SE"), ("norwegen", "NO"), ("finnland", "FI"), ("irland", "IE"),
+    ("großbritannien", "GB"), ("vereinigtes königreich", "GB"), ("united kingdom", "GB"), ("uk", "GB"), ("great britain", "GB"),
+    ("england", "GB"), ("scotland", "GB"), ("usa", "US"), ("us", "US"), ("united states", "US"), ("vereinigte staaten", "US"),
+    ("russia", "RU"), ("south korea", "KR"), ("korea", "KR"), ("vietnam", "VN"), ("turkey", "TR"), ("türkei", "TR"),
+    ("iran", "IR"), ("taiwan", "TW"), ("bolivia", "BO"), ("venezuela", "VE"), ("tanzania", "TZ"), ("moldova", "MD"),
+    ("ungarn", "HU"), ("rumänien", "RO"), ("griechenland", "GR"), ("kroatien", "HR"), ("slowakei", "SK"), ("slowenien", "SI"),
+    ("uae", "AE"), ("emirates", "AE"), ("indien", "IN"), ("china", "CN"), ("japan", "JP"), ("kanada", "CA"), ("australien", "AU"),
+];
+
+/// Country name (English, German, Dutch), alpha 2 or alpha 3 code to ISO 3166 alpha 2.
+pub fn iso(country: &str) -> Option<String> {
+    let v = country.trim().to_lowercase();
+    if let Some(code) = COUNTRIES.get(&v) {
+        return Some((*code).to_string());
+    }
+    let upper = v.to_uppercase();
+    rust_iso3166::from_alpha2(&upper).map(|_| upper)
 }
 
 pub fn workplace(remote: Option<bool>, hybrid: Option<bool>, onsite: Option<bool>) -> Option<String> {
