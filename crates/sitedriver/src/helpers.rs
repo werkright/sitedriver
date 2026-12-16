@@ -28,9 +28,9 @@ pub fn html(input: &str) -> String {
     BLANK.replace_all(&tidy, "\n\n").trim().to_string()
 }
 
-static DOTTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})\b").unwrap());
+static DOTTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{1,2})[.-](\d{1,2})[.-](\d{4})\b").unwrap());
 
-/// Rfc3339, rfc2822, epoch seconds or milliseconds, a leading yyyy-mm-dd or a German dd.mm.yyyy, to rfc3339 in UTC.
+/// Rfc3339, rfc2822, epoch seconds or milliseconds, a leading yyyy-mm-dd or a German dd.mm.yyyy (or dd-mm-yyyy), to rfc3339 in UTC.
 pub fn date(v: &Value) -> Option<String> {
     let parsed: Option<DateTime<Utc>> = match v {
         Value::Number(n) => {
@@ -173,8 +173,9 @@ pub fn period_word(raw: &str) -> Option<&'static str> {
     PERIODS.iter().find(|(_, keys)| keys.iter().any(|k| words.iter().any(|w| w.trim_end_matches('.') == k.trim_end_matches('.') || (k.len() > 3 && w.starts_with(k))))).map(|(name, _)| *name)
 }
 
-static MONTH_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d{1,2})[./](\d{4})\b").unwrap());
-static NAMED_MONTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b([a-zäöü]{3,9})\.?\s+(\d{4})\b").unwrap());
+static MONTH_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d{1,2})[./](\d{4}|\d{2})\b").unwrap());
+// "Februar/März 2027" names a start range, its first month is the start.
+static NAMED_MONTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b([a-zäöü]{3,9})\.?(?:\s*/\s*[a-zäöü]{3,9}\.?)?\s+(\d{4})\b").unwrap());
 const MONTHS: &[&[&str]] = &[
     &["jan", "januar", "january", "jän", "jänner"],
     &["feb", "februar", "february"],
@@ -190,7 +191,7 @@ const MONTHS: &[&[&str]] = &[
     &["dez", "dec", "dezember", "december"],
 ];
 
-/// A start like `01.03.2027`, `2027-03-01`, `03/2027`, `März 2027` or `Mar 2027` to `yyyy-mm`.
+/// A start like `01.03.2027`, `2027-03-01`, `03/2027`, `01/27`, `März 2027` or `Mar 2027` to `yyyy-mm`.
 pub fn month(v: &Value) -> Option<String> {
     if let Some(d) = date(v) {
         return Some(d[..7].to_string());
@@ -198,7 +199,8 @@ pub fn month(v: &Value) -> Option<String> {
     let text = v.as_str()?;
     if let Some(c) = MONTH_YEAR.captures(text) {
         let m: u32 = c[1].parse().ok()?;
-        return (1..=12).contains(&m).then(|| format!("{}-{m:02}", &c[2]));
+        let year = if c[2].len() == 2 { format!("20{}", &c[2]) } else { c[2].to_string() };
+        return (1..=12).contains(&m).then(|| format!("{year}-{m:02}"));
     }
     let c = NAMED_MONTH.captures(text)?;
     let word = c[1].to_lowercase();
@@ -208,7 +210,8 @@ pub fn month(v: &Value) -> Option<String> {
 
 static SHARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\d{1,3})\s*%\s*(remote|home|vor ort|on.?site|präsenz)|(remote|vor ort|on.?site)\s*\(?\s*(\d{1,3})\s*%").unwrap());
 
-/// A workplace from text a source writes: "60 % remote", "Remote (30 %)", "50% vor Ort", "Hybrid", "Fully remote".
+/// A workplace from text a source writes: "60 % remote", "Remote (30 %)", "50% vor Ort", "Hybrid", "Fully remote",
+/// "München/Remote". In a long text only a stated share counts.
 pub fn workplace_text(text: &str) -> Option<String> {
     let t = text.to_lowercase();
     if let Some(c) = SHARE.captures(&t) {
@@ -226,12 +229,22 @@ pub fn workplace_text(text: &str) -> Option<String> {
         }
         .into());
     }
+    // In a long text (a description) loose words mean nothing, only a stated share counts.
+    if t.chars().count() > 120 {
+        return None;
+    }
     let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    let onsite_words = ["vor ort", "onsite", "on-site", "on site", "präsenz", "in office", "im büro"];
+    // "München/Remote", "Berlin & Remote", "Remote oder vor Ort": a place or on site next to remote is both.
+    let joined = ["/", "&", "+", " oder ", " or ", " und ", " and "].iter().any(|j| t.contains(j));
+    if has(&["remote"]) && (has(&onsite_words) || joined) {
+        return Some("hybrid".into());
+    }
     if has(&["hybrid"]) {
         Some("hybrid".into())
     } else if has(&["remote", "home office", "homeoffice", "mobiles arbeiten"]) {
         Some("remote".into())
-    } else if has(&["vor ort", "onsite", "on-site", "on site", "präsenz", "in office", "im büro"]) {
+    } else if has(&onsite_words) {
         Some("onsite".into())
     } else {
         None

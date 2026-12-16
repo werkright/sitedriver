@@ -124,12 +124,13 @@ Pure helpers (done)
 
 - `html(s)` block tags to line breaks, list items to bullets, every named and numeric entity decoded, whitespace tidied.
 - `select(html, css)` every match of a CSS selector as `{ text, raw, html, attrs }` (`text` whitespace collapsed, `raw` as is).
-- `date(v)` rfc3339, rfc2822, epoch seconds or milliseconds, a leading `yyyy-mm-dd` or a German `dd.mm.yyyy`, to rfc3339 UTC.
-- `month(v)` a start like `01.03.2027`, `03/2027`, `März 2027` or `Mar 2027` to `yyyy-mm`.
-- `jsonld(html, type = "JobPosting")` the first JSON-LD object of that type, `@graph` and arrays searched, broken blocks skipped.
+- `date(v)` rfc3339, rfc2822, epoch seconds or milliseconds, a leading `yyyy-mm-dd` or a German `dd.mm.yyyy` (or `dd-mm-yyyy`), to rfc3339 UTC.
+- `month(v)` a start like `01.03.2027`, `03/2027`, `01/27`, `März 2027`, `Februar/März 2027` (the first) or `Mar 2027` to `yyyy-mm`.
+- `jsonld(html, type = "JobPosting")` the first JSON-LD object of that type, `@graph` and arrays searched, raw line breaks in strings tolerated, broken blocks skipped.
+- `script_json(html, marker)` the JSON value a page script assigns after `marker` (for example `window.__STATE__=`), cut by matching brackets.
 - `iso(country)` ISO 3166 alpha 2 from a code, an English name, common German and Dutch names and short forms. For a place like `Munich, Bavaria, Germany` it reads the last part.
 - `pay(min, max, currency, period)` to `{ min, max, currency, period }`, currency from ISO codes, symbols or names, period from words in English, German, Dutch and French.
-- `workplace(remote, hybrid, onsite)` from flags, or `workplace(text)` from what a source writes (`60 % remote`, `Remote (30 %)`, `50% vor Ort`, `Hybrid`, `Fully remote`), and `list(x)` (always an array).
+- `workplace(remote, hybrid, onsite)` from flags, or `workplace(text)` from what a source writes (`60 % remote`, `Remote (30 %)`, `50% vor Ort`, `Hybrid`, `Fully remote`, `München/Remote` is hybrid; in a text over 120 characters only a stated share counts), and `list(x)` (always an array).
 - Planned: `jq(value, expr)`, `xpath(xml, expr)`.
 
 ## Journal and testing

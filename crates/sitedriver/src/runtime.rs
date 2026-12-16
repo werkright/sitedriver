@@ -59,8 +59,27 @@ const ctx = harden({
     const want = type || 'JobPosting';
     const found = [];
     const walk = (v) => { if (Array.isArray(v)) v.forEach(walk); else if (v && typeof v === 'object') { const t = v['@type']; if (t === want || (Array.isArray(t) && t.includes(want))) found.push(v); if (v['@graph']) walk(v['@graph']); } };
-    for (const s of callSync('select', { html: html == null ? '' : String(html), css: 'script[type="application/ld+json"]' })) { try { walk(JSON.parse(s.raw)); } catch (e) {} }
+    for (const s of callSync('select', { html: html == null ? '' : String(html), css: 'script[type="application/ld+json"]' })) {
+      // Hand written JSON-LD often has raw line breaks inside strings, as whitespace they are harmless.
+      for (const text of [s.raw, s.raw.replace(/[\n\r\t]+/g, ' ')]) { try { walk(JSON.parse(text)); break; } catch (e) {} }
+    }
     return found[0];
+  },
+  script_json: (html, marker) => {
+    const text = html == null ? '' : String(html);
+    const at = text.indexOf(marker);
+    if (at < 0) return undefined;
+    let i = at + marker.length;
+    while (i < text.length && !'{['.includes(text[i])) i++;
+    let depth = 0, quote = '', escaped = false;
+    for (let j = i; j < text.length; j++) {
+      const c = text[j];
+      if (quote) { if (escaped) escaped = false; else if (c === '\\') escaped = true; else if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '{' || c === '[') depth++;
+      else if (c === '}' || c === ']') { depth--; if (depth === 0) { try { return JSON.parse(text.slice(i, j + 1)); } catch (e) { return undefined; } } }
+    }
+    return undefined;
   },
   keep: (id) => { callSync('emit', { type: 'keep', record: { external_id: String(id) } }); },
   select: (html, css) => { const r = callSync('select', { html: html == null ? '' : String(html), css }); if (!Array.isArray(r)) throw new TypeError(r.error); return r; },
