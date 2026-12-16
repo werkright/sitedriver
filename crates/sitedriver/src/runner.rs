@@ -24,25 +24,34 @@ pub struct JournalFile {
 /// sites that need a real browser go through `ctx.goto`.
 pub const USER_AGENT: &str = concat!("sitedriver/", env!("CARGO_PKG_VERSION"), " (+https://github.com/werkright/sitedriver)");
 
-/// What to run: a manifest, its flow and where the arguments come from.
-#[derive(Debug, Clone, Default)]
+/// What to run: a manifest, its flow and where the arguments come from. Also the CLI arguments of every binary that runs flows.
+#[derive(Debug, Clone, Default, clap::Args)]
 pub struct RunOptions {
+    /// The site manifest.
     pub site: PathBuf,
-    /// Ignored with `replay`, the journal names its flow.
+    /// Flow to run, ignored with --replay (the journal names its flow).
+    #[arg(long, default_value = "collect")]
     pub flow: String,
     /// Tenants file instead of the one the manifest names.
+    #[arg(long)]
     pub tenants: Option<PathBuf>,
-    /// Only the first N tenants.
+    /// Run only the first N tenants.
+    #[arg(long)]
     pub limit: Option<usize>,
     /// Inputs as JSON for flows without tenants.
+    #[arg(long)]
     pub input: Option<String>,
-    /// NDJSON output of an earlier run, its ids count as known per scope.
+    /// NDJSON output of an earlier run: its job and keep ids count as known per scope.
+    #[arg(long)]
     pub known: Option<PathBuf>,
     /// Records as NDJSON, stdout when missing.
+    #[arg(long)]
     pub out: Option<PathBuf>,
-    /// One journal per run goes into this directory.
+    /// Write one journal per run into this directory.
+    #[arg(long)]
     pub journal: Option<PathBuf>,
     /// Replay this journal offline instead of running live.
+    #[arg(long)]
     pub replay: Option<PathBuf>,
 }
 

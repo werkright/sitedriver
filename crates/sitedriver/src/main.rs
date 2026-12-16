@@ -20,34 +20,7 @@ enum Cmd {
     /// Validate site manifests (site.yml) and their flow files, exits non zero on any error.
     Check { files: Vec<PathBuf> },
     /// Run a flow live, once per tenant when the manifest has tenants, or replay a recorded journal.
-    Run {
-        /// The site manifest.
-        site: PathBuf,
-        /// Flow to run, ignored with --replay.
-        #[arg(long, default_value = "collect")]
-        flow: String,
-        /// Tenants file instead of the one the manifest names.
-        #[arg(long)]
-        tenants: Option<PathBuf>,
-        /// Run only the first N tenants.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Inputs as JSON for flows without tenants.
-        #[arg(long)]
-        input: Option<String>,
-        /// NDJSON output of an earlier run: its job and keep ids count as known per scope.
-        #[arg(long)]
-        known: Option<PathBuf>,
-        /// Records as NDJSON, stdout when missing.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Write one journal per run into this directory.
-        #[arg(long)]
-        journal: Option<PathBuf>,
-        /// Replay this journal offline instead of running live.
-        #[arg(long)]
-        replay: Option<PathBuf>,
-    },
+    Run(RunOptions),
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -56,8 +29,7 @@ async fn main() -> Result<()> {
         Cmd::Schema => println!("{}", serde_json::to_string_pretty(&sitedriver::schema())?),
         Cmd::Check { files } => check(files)?,
         Cmd::Js { file } => print!("{}", sitedriver::ts::load(&file)?),
-        Cmd::Run { site, flow, tenants, limit, input, known, out, journal, replay } => {
-            let opts = RunOptions { site, flow, tenants, limit, input, known, out, journal, replay };
+        Cmd::Run(opts) => {
             let summary = runner::run(&opts, Rc::new(Tidy), browser()).await?;
             if summary.failed > 0 {
                 std::process::exit(1);

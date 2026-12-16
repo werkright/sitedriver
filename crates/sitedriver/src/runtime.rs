@@ -227,7 +227,7 @@ impl Host {
         if status >= 400 && !rules.ignore.contains(&status) {
             return envelope_err("HttpStatus", &format!("{} answered {status}", req.url));
         }
-        decorate(raw["ok"].clone(), req.decode).to_string()
+        decorate(raw["ok"].clone(), req.decode)
     }
 
     fn parse_request(args: &Value, call: &str) -> Result<(Request, Rules), String> {
@@ -402,14 +402,14 @@ pub fn tidy(v: Value) -> Value {
     }
 }
 
-fn decorate(mut res: Value, decode: Decode) -> Value {
+fn decorate(mut res: Value, decode: Decode) -> String {
     let text = res["text"].as_str().unwrap_or_default().to_string();
     match decode {
         Decode::Json => res["json"] = serde_json::from_str(&text).unwrap_or(Value::Null),
         Decode::Xml | Decode::Rss => res["xml"] = crate::xml::to_json(&text).unwrap_or(Value::Null),
         Decode::Html | Decode::Text => {}
     }
-    envelope_ok(res).parse().unwrap_or(Value::Null)
+    envelope_ok(res)
 }
 
 fn envelope_ok(v: Value) -> String {
