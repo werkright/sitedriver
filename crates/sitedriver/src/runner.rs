@@ -2,6 +2,7 @@
 
 use crate::journal::Entry;
 use crate::runtime::{self, Browser, Host, Limits, Pacer, Records, Shared};
+use crate::spec::Manifest;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,36 +54,78 @@ pub struct Summary {
     pub failed: usize,
 }
 
+/// A loaded site flow: its manifest, the flow code and the limits, ready to run once per scope.
+pub struct Site {
+    pub manifest: Manifest,
+    pub dir: PathBuf,
+    pub flow: String,
+    code: String,
+    limits: Limits,
+}
+
+impl Site {
+    pub fn load(site: &Path, flow: &str) -> Result<Self> {
+        let manifest = crate::parse(&std::fs::read_to_string(site).with_context(|| site.display().to_string())?)?;
+        let dir = site.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let decl = manifest.flows.get(flow).with_context(|| format!("flow {flow} is not declared in {}", site.display()))?;
+        let code = crate::ts::load(&dir.join(&decl.file))?;
+        let mut limits = Limits::default();
+        if let Some(secs) = manifest.limits.as_ref().and_then(|l| l.run_seconds) {
+            limits.time = std::time::Duration::from_secs(secs.into());
+        }
+        if let Some(mb) = manifest.limits.as_ref().and_then(|l| l.memory_mb) {
+            limits.memory_bytes = (mb as usize) << 20;
+        }
+        Ok(Self { manifest, dir, flow: flow.to_string(), code, limits })
+    }
+
+    /// One `(scope, argument)` per tenant when the manifest has tenants, else one run named `input` with `input`.
+    pub fn scopes(&self, tenants: Option<&Path>, limit: Option<usize>, input: Value) -> Result<Vec<(String, Value)>> {
+        let Some(t) = &self.manifest.tenants else { return Ok(vec![("input".into(), input)]) };
+        let file = tenants.map_or_else(|| self.dir.join(&t.file), Path::to_path_buf);
+        let data: Value = serde_json::from_str(&std::fs::read_to_string(&file).with_context(|| file.display().to_string())?)?;
+        let list = data.get("companies").and_then(Value::as_array).cloned().or_else(|| data.as_array().cloned()).unwrap_or_default();
+        Ok(list
+            .into_iter()
+            .filter(|c| t.filter.iter().all(|(k, v)| c.get(k).and_then(Value::as_str) == Some(v.as_str())))
+            .filter_map(|c| Some((c.get("slug")?.as_str()?.to_string(), c)))
+            .take(limit.unwrap_or(usize::MAX))
+            .collect())
+    }
+
+    /// The client, pacing, record rules, browser and auth every run of this site shares.
+    pub fn shared(&self, records: Rc<dyn Records>, browser: Option<Rc<dyn Browser>>) -> Result<Rc<Shared>> {
+        let client = reqwest::Client::builder().user_agent(USER_AGENT).timeout(std::time::Duration::from_secs(30)).gzip(true).build()?;
+        Ok(Rc::new(Shared {
+            client,
+            pacer: Pacer::new(self.manifest.limits.as_ref().and_then(|l| l.requests_per_minute)),
+            base_url: self.manifest.urls.get("home").cloned(),
+            records,
+            browser,
+            auth: self.manifest.auth.clone(),
+        }))
+    }
+
+    /// Runs the flow for one scope, live or (with `replay`) against a journal.
+    pub async fn run(&self, shared: &Rc<Shared>, arg: &Value, known: HashSet<String>, replay: Option<Vec<Entry>>) -> Result<runtime::Outcome> {
+        let host = Host::new(shared.clone(), known, replay);
+        runtime::run(&self.code, &self.flow, arg, host, &self.limits).await
+    }
+}
+
 /// Runs a flow once per tenant (or once with the inputs, or as a replay), writes records as NDJSON and journals.
 pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Option<Rc<dyn Browser>>) -> Result<Summary> {
     let RunOptions { site, flow, tenants, limit, input, known, out, journal: journal_dir, replay } = opts.clone();
-    let site = site.as_path();
-    let manifest = crate::parse(&std::fs::read_to_string(site).with_context(|| site.display().to_string())?)?;
-    let dir = site.parent().unwrap_or(Path::new("."));
     let recorded: Option<JournalFile> = match &replay {
         Some(p) => Some(serde_json::from_str(&std::fs::read_to_string(p).with_context(|| p.display().to_string())?)?),
         None => None,
     };
     let flow = recorded.as_ref().map_or(flow, |r| r.flow.clone());
-    let decl = manifest.flows.get(&flow).with_context(|| format!("flow {flow} is not declared in {}", site.display()))?;
-    let code = crate::ts::load(&dir.join(&decl.file))?;
-
-    let args: Vec<(String, Value)> = if let Some(r) = &recorded {
-        vec![("replay".into(), r.arg.clone())]
-    } else if let Some(t) = &manifest.tenants {
-        let file = tenants.unwrap_or_else(|| dir.join(&t.file));
-        let data: Value = serde_json::from_str(&std::fs::read_to_string(&file).with_context(|| file.display().to_string())?)?;
-        let list = data.get("companies").and_then(Value::as_array).cloned().or_else(|| data.as_array().cloned()).unwrap_or_default();
-        list.into_iter()
-            .filter(|c| t.filter.iter().all(|(k, v)| c.get(k).and_then(Value::as_str) == Some(v.as_str())))
-            .filter_map(|c| Some((c.get("slug")?.as_str()?.to_string(), c)))
-            .take(limit.unwrap_or(usize::MAX))
-            .collect()
-    } else {
-        vec![("input".into(), input.as_deref().map(serde_json::from_str).transpose()?.unwrap_or(json!({})))]
+    let spec = Site::load(&site, &flow)?;
+    let args = match &recorded {
+        Some(r) => vec![("replay".to_string(), r.arg.clone())],
+        None => spec.scopes(tenants.as_deref(), limit, input.as_deref().map(serde_json::from_str).transpose()?.unwrap_or(json!({})))?,
     };
-
-    let client = reqwest::Client::builder().user_agent(USER_AGENT).timeout(std::time::Duration::from_secs(30)).gzip(true).build()?;
     let mut known_ids: HashMap<String, HashSet<String>> = HashMap::new();
     if let Some(p) = &known {
         for line in std::fs::read_to_string(p).with_context(|| p.display().to_string())?.lines() {
@@ -92,21 +135,7 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
             }
         }
     }
-    let mut limits = Limits::default();
-    if let Some(secs) = manifest.limits.as_ref().and_then(|l| l.run_seconds) {
-        limits.time = std::time::Duration::from_secs(secs.into());
-    }
-    if let Some(mb) = manifest.limits.as_ref().and_then(|l| l.memory_mb) {
-        limits.memory_bytes = (mb as usize) << 20;
-    }
-    let shared = Rc::new(Shared {
-        client,
-        pacer: Pacer::new(manifest.limits.as_ref().and_then(|l| l.requests_per_minute)),
-        base_url: manifest.urls.get("home").cloned(),
-        records: records_rules,
-        browser,
-        auth: manifest.auth.clone(),
-    });
+    let shared = spec.shared(records_rules, browser)?;
     let mut sink: Box<dyn Write> = match &out {
         Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p)?)),
         None => Box::new(std::io::stdout().lock()),
@@ -117,8 +146,7 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
     let started = Instant::now();
     let (mut records, mut gone, mut failed) = (0usize, 0usize, 0usize);
     for (scope, arg) in &args {
-        let host = Host::new(shared.clone(), known_ids.remove(scope).unwrap_or_default(), recorded.as_ref().map(|r| r.entries.clone()));
-        let outcome = runtime::run(&code, &flow, arg, host, &limits).await?;
+        let outcome = spec.run(&shared, arg, known_ids.remove(scope).unwrap_or_default(), recorded.as_ref().map(|r| r.entries.clone())).await?;
         for (kind, record) in &outcome.records {
             writeln!(sink, "{}", json!({ "scope": scope, "type": kind, "record": record }))?;
         }
