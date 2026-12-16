@@ -235,9 +235,11 @@ pub fn workplace_text(text: &str) -> Option<String> {
     }
     let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
     let onsite_words = ["vor ort", "onsite", "on-site", "on site", "präsenz", "in office", "im büro"];
-    // "München/Remote", "Berlin & Remote", "Remote oder vor Ort": a place or on site next to remote is both.
-    let joined = ["/", "&", "+", " oder ", " or ", " und ", " and "].iter().any(|j| t.contains(j));
-    if has(&["remote"]) && (has(&onsite_words) || joined) {
+    // "München/Remote", "Berlin & Remote", "Remote oder vor Ort", "Remote, sporadisch Workshops in Stuttgart":
+    // a place, on site or occasional visits next to remote is both.
+    let joined = ["/", "&", "+", "|", "·", " oder ", " or ", " und ", " and "].iter().any(|j| t.contains(j));
+    let visits = has(&["sporadisch", "gelegentlich", "teilweise", "occasional", "workshop", "termine"]);
+    if has(&["remote"]) && (has(&onsite_words) || joined || visits) {
         return Some("hybrid".into());
     }
     if has(&["hybrid"]) {
