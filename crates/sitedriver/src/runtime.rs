@@ -140,7 +140,7 @@ impl Shared {
         if let Some(t) = self.tab.borrow().clone() {
             return Ok(t);
         }
-        let browser = sitedriver_browser::Browser::launch(&sitedriver_browser::Config::default()).await?;
+        let browser = sitedriver_browser::Browser::launch(&sitedriver_browser::Config::from_env()?).await?;
         let tab = browser.tab().await?;
         let t = Rc::new((browser, tab));
         *self.tab.borrow_mut() = Some(t.clone());

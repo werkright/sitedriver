@@ -19,26 +19,49 @@ pub use detect::Wall;
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// `SITEDRIVER_CHROME`, else the first Chrome, Chromium or Brave found on this machine.
     pub chrome: PathBuf,
-    /// Persistent profile. It keeps `cf_clearance`, which is bound to exit IP and user agent, so use one per egress.
+    /// `SITEDRIVER_PROFILE`, else one folder per egress under `~/.cache/sitedriver`, because the `cf_clearance`
+    /// it keeps is bound to the exit IP and user agent.
     pub profile_dir: PathBuf,
+    /// `SITEDRIVER_PROXY`, for example a VPN container's HTTP proxy.
     pub proxy: Option<String>,
-    /// X display for the window (`SITEDRIVER_DISPLAY`, else the virtual screen :99). Cloudflare fails every headless run.
+    /// `SITEDRIVER_DISPLAY`, else the virtual screen :99. Cloudflare fails every headless run.
     pub display: String,
+    /// `SITEDRIVER_LANG`, else de-DE.
     pub lang: String,
     pub window: (u32, u32),
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            chrome: "/usr/bin/google-chrome-stable".into(),
-            profile_dir: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".cache/sitedriver/browser-profile"),
-            proxy: None,
-            display: std::env::var("SITEDRIVER_DISPLAY").unwrap_or_else(|_| ":99".into()),
-            lang: "de-DE".into(),
+const CHROMES: &[&str] = &["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "brave", "brave-browser"];
+
+/// The first browser binary on PATH, then the usual macOS install locations.
+pub fn find_chrome() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let on_path = CHROMES.iter().find_map(|name| std::env::split_paths(&path).map(|dir| dir.join(name)).find(|p| p.is_file()));
+    on_path.or_else(|| {
+        ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+    })
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let chrome = var("SITEDRIVER_CHROME").map(PathBuf::from).or_else(find_chrome).context("no Chrome, Chromium or Brave found, set SITEDRIVER_CHROME")?;
+        let proxy = var("SITEDRIVER_PROXY");
+        let cache = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".cache/sitedriver");
+        let egress = proxy.as_deref().map(|p| format!("browser-profile-{}", p.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>()));
+        Ok(Self {
+            chrome,
+            profile_dir: var("SITEDRIVER_PROFILE").map(PathBuf::from).unwrap_or_else(|| cache.join(egress.as_deref().unwrap_or("browser-profile"))),
+            proxy,
+            display: var("SITEDRIVER_DISPLAY").unwrap_or_else(|| ":99".into()),
+            lang: var("SITEDRIVER_LANG").unwrap_or_else(|| "de-DE".into()),
             window: (1366, 900),
-        }
+        })
     }
 }
 
