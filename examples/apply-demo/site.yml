@@ -1,0 +1,26 @@
+spec: sitedriver/v1
+version: 1
+sdk: 2026-12
+site: { name: Example Jobs, kind: job-board }
+urls: { home: "https://jobs.example.com" }
+auth:
+  web: { type: login_flow, flow: signed_in, test: { url: /account, css: "a[href*='logout']" } }
+flows:
+  signed_in:
+    file: flows.ts
+    needs: { identity: user_session, browser: true }
+  apply:
+    file: flows.ts
+    needs: { identity: user_session, browser: true }
+    inputs:
+      job_url: { type: string }
+      cover_text: { type: string }
+      cv_path: { type: file }
+    approve: [cover_text, cv_path]
+    final: true
+tests:
+  dry_run: [apply]
+health:
+  schedule: daily
+  inputs:
+    apply: { job_url: "https://jobs.example.com/jobs/123", cover_text: "health check", cv_path: "fixtures/cv.pdf" }

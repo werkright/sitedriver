@@ -1,14 +1,14 @@
 # sitedriver
 
-Site flows defined as data. A spec is YAML: HTTP requests with any auth, requests sent from inside a signed in page, browser steps with real input events, JS evaluated in the page, captures, asserts, paging, records, human handoffs and approval gates. The same spec runs headless on a server or in a user's own browser, and every flow is end to end testable through fixtures, dry runs that stop before the final submit, and scheduled health checks.
+Turn any website into a reliable, testable API. A site is a small manifest (`site.yml`) plus TypeScript flows written against a host SDK. Every effect goes through `ctx`: HTTP with any auth, requests from inside a signed in page, real browser input, JS evaluated in the page, human handoffs, approval before an irreversible submit, records. Because the engine owns every effect, it records each run as a journal, replays it offline as a test, stops dry runs before the submit, and enforces approval and rate limits whatever the flow code does.
 
-sitedriver ships no site knowledge. You bring the specs.
+sitedriver ships no site knowledge. You bring the sites.
 
 ```sh
-sitedriver check site/collect.yml     # validate specs
-sitedriver schema > sitedriver.json   # JSON Schema for editors and CI
+sitedriver check sites/*/site.yml     # validate manifests and their flow files
+sitedriver schema > manifest.json     # JSON Schema of the manifest for editors and CI
 ```
 
-Status: the spec format and its checks. The runtime (HTTP, browser through Chromium over CDP, fixtures) comes next. See `examples/`.
+Status: manifest format, SDK argument types and checks. Next is the runtime (QuickJS sandbox, HTTP, journal, replay), then the browser host calls over CDP. See `examples/`.
 
 MIT licensed.

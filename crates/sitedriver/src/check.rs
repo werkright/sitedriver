@@ -1,6 +1,7 @@
-//! Rules the type system cannot express: one action per step, flows that exist, a final step only where it belongs.
+//! Rules the schema cannot express. A manifest that passes promises flows that exist and are safe to run.
 
-use crate::spec::{FORMAT, Flow, SpecFile, Step, World};
+use crate::spec::{Auth, FORMAT, Manifest};
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -10,90 +11,90 @@ pub struct Problem {
     pub warning: bool,
 }
 
-pub fn check(file: &SpecFile) -> Vec<Problem> {
+/// `dir` is the site folder, used to read the flow files. Without it file checks are skipped.
+pub fn check(m: &Manifest, dir: Option<&Path>) -> Vec<Problem> {
     let mut out = Vec::new();
-    if file.spec != FORMAT {
-        out.push(error("spec", format!("is {:?}, this engine reads {FORMAT}", file.spec)));
+    if m.spec != FORMAT {
+        out.push(error("spec", format!("is {:?}, this engine reads {FORMAT}", m.spec)));
     }
-    for (name, flow) in &file.flows {
-        check_flow(file, name, flow, &mut out);
+    if !is_month(&m.sdk) {
+        out.push(error("sdk", format!("{:?} is not a dated API like 2026-12", m.sdk)));
     }
-    for (name, auth) in &file.auth {
-        if let crate::spec::Auth::LoginFlow { flow, .. } = auth
-            && !file.flows.contains_key(flow)
+    if m.flows.is_empty() {
+        out.push(error("flows", "declares no flow".into()));
+    }
+    for (name, flow) in &m.flows {
+        let at = format!("flows.{name}");
+        for field in &flow.approve {
+            if !flow.inputs.contains_key(field) {
+                out.push(error(&format!("{at}.approve"), format!("{field:?} is not a declared input")));
+            }
+        }
+        if flow.is_final && flow.approve.is_empty() {
+            out.push(error(&at, "has a final step but no approve fields, the user must see what gets sent".into()));
+        }
+        if !flow.approve.is_empty() && !flow.is_final {
+            out.push(warning(&at, "has approve fields but no final step".into()));
+        }
+        if flow.main_world {
+            out.push(warning(&at, "reads the page main world, reviewed by hand".into()));
+        }
+        if let Some(dir) = dir {
+            let path = dir.join(&flow.file);
+            match std::fs::read_to_string(&path) {
+                Ok(src) if !exports(&src, name) => out.push(error(&format!("{at}.file"), format!("{} has no export named {name}", flow.file))),
+                Ok(_) => {}
+                Err(_) => out.push(error(&format!("{at}.file"), format!("{} not found", flow.file))),
+            }
+        }
+    }
+    for (name, auth) in &m.auth {
+        if let Auth::LoginFlow { flow, .. } = auth
+            && !m.flows.contains_key(flow)
         {
-            out.push(error(&format!("auth.{name}.flow"), format!("flow {flow:?} is not defined in this file")));
+            out.push(error(&format!("auth.{name}.flow"), format!("flow {flow:?} is not declared")));
+        }
+    }
+    if let Some(tests) = &m.tests {
+        for (i, r) in tests.replay.iter().enumerate() {
+            if !m.flows.contains_key(&r.flow) {
+                out.push(error(&format!("tests.replay[{i}].flow"), format!("flow {:?} is not declared", r.flow)));
+            }
+        }
+        for name in &tests.dry_run {
+            match m.flows.get(name) {
+                None => out.push(error("tests.dry_run", format!("flow {name:?} is not declared"))),
+                Some(f) if !f.is_final => out.push(error("tests.dry_run", format!("flow {name:?} has no final step to stop before"))),
+                Some(_) => {}
+            }
+        }
+    }
+    if let Some(health) = &m.health {
+        for (name, inputs) in &health.inputs {
+            let Some(flow) = m.flows.get(name) else {
+                out.push(error(&format!("health.inputs.{name}"), "flow is not declared".into()));
+                continue;
+            };
+            for (input, decl) in &flow.inputs {
+                if !decl.optional && !inputs.contains_key(input) {
+                    out.push(error(&format!("health.inputs.{name}"), format!("misses required input {input:?}")));
+                }
+            }
         }
     }
     out
 }
 
-fn check_flow(file: &SpecFile, name: &str, flow: &Flow, out: &mut Vec<Problem>) {
-    let path = format!("flows.{name}");
-    if flow.steps.is_empty() {
-        out.push(error(&path, "has no steps".into()));
-    }
-    let mut finals = 0;
-    walk(file, &path, &flow.steps, &mut finals, out);
-    if finals > 1 {
-        out.push(error(&path, format!("has {finals} steps marked final, a dry run needs exactly one stop point")));
-    }
-    let browser = any(&flow.steps, &Step::uses_browser);
-    if browser && !flow.needs.browser {
-        out.push(error(&format!("{path}.needs.browser"), "must be true, the flow has browser or page_fetch steps".into()));
-    }
+/// A text level check until the publish pipeline parses the TypeScript.
+fn exports(src: &str, name: &str) -> bool {
+    [format!("export async function {name}("), format!("export function {name}("), format!("export const {name} ")]
+        .iter()
+        .any(|needle| src.contains(needle.as_str()))
 }
 
-fn walk(file: &SpecFile, path: &str, steps: &[Step], finals: &mut usize, out: &mut Vec<Problem>) {
-    for (i, step) in steps.iter().enumerate() {
-        let at = format!("{path}.steps[{i}]");
-        let actions = step.actions();
-        if actions.len() > 1 {
-            out.push(error(&at, format!("has {} action keys ({}), a step takes at most one", actions.len(), actions.join(", "))));
-        }
-        if actions.is_empty() && step.capture.is_empty() && step.assert.is_none() && step.steps.is_empty() {
-            out.push(error(&at, "does nothing, it needs an action, a capture or an assert".into()));
-        }
-        if step.is_final {
-            *finals += 1;
-        }
-        if let Some(run) = &step.run
-            && !file.flows.contains_key(run.flow())
-        {
-            out.push(error(&format!("{at}.run"), format!("flow {:?} is not defined in this file", run.flow())));
-        }
-        for (name, extract) in &step.capture {
-            if extract.sources() != 1 {
-                out.push(error(&format!("{at}.capture.{name}"), format!("needs exactly one source (jq, css, xpath, regex, header, cookie, storage or value), has {}", extract.sources())));
-            }
-        }
-        if let Some(emit) = &step.emit {
-            for (field, extract) in &emit.map {
-                if extract.sources() != 1 {
-                    out.push(error(&format!("{at}.emit.map.{field}"), format!("needs exactly one source, has {}", extract.sources())));
-                }
-            }
-        }
-        if let Some(eval) = &step.eval
-            && eval.code.is_some() == eval.file.is_some()
-        {
-            out.push(error(&format!("{at}.browser.eval"), "needs exactly one of code or file".into()));
-        }
-        if step.eval.as_ref().is_some_and(|e| e.world == World::Main) {
-            out.push(warning(&format!("{at}.browser.eval"), "runs in the main world, reviewed by hand".into()));
-        }
-        if step.script.is_some() {
-            out.push(warning(&format!("{at}.script"), "uses the script escape hatch, reviewed by hand".into()));
-        }
-        if !step.steps.is_empty() && step.for_each.is_none() {
-            out.push(error(&format!("{at}.steps"), "nested steps need a for_each".into()));
-        }
-        walk(file, &at, &step.steps, finals, out);
-    }
-}
-
-fn any(steps: &[Step], f: &dyn Fn(&Step) -> bool) -> bool {
-    steps.iter().any(|s| f(s) || any(&s.steps, f))
+fn is_month(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 7 && b[4] == b'-' && b.iter().enumerate().all(|(i, c)| i == 4 || c.is_ascii_digit())
 }
 
 fn error(path: &str, message: String) -> Problem {

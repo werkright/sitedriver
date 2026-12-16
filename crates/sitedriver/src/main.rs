@@ -11,9 +11,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print the JSON Schema of the spec format.
+    /// Print the JSON Schema of the site manifest.
     Schema,
-    /// Validate spec files, exits non zero on any error.
+    /// Validate site manifests (site.yml) and their flow files, exits non zero on any error.
     Check { files: Vec<PathBuf> },
 }
 
@@ -25,7 +25,7 @@ fn main() -> Result<()> {
             for path in files {
                 let text = std::fs::read_to_string(&path).with_context(|| path.display().to_string())?;
                 let problems = match sitedriver::parse(&text) {
-                    Ok(spec) => sitedriver::check(&spec),
+                    Ok(spec) => sitedriver::check(&spec, path.parent()),
                     Err(e) => vec![sitedriver::Problem { path: "file".into(), message: e.to_string(), warning: false }],
                 };
                 for p in &problems {
