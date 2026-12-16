@@ -96,6 +96,9 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
     if let Some(secs) = manifest.limits.as_ref().and_then(|l| l.run_seconds) {
         limits.time = std::time::Duration::from_secs(secs.into());
     }
+    if let Some(mb) = manifest.limits.as_ref().and_then(|l| l.memory_mb) {
+        limits.memory_bytes = (mb as usize) << 20;
+    }
     let shared = Rc::new(Shared {
         client,
         pacer: Pacer::new(manifest.limits.as_ref().and_then(|l| l.requests_per_minute)),

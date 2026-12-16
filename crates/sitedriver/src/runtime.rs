@@ -73,7 +73,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { time: Duration::from_secs(120), memory_bytes: 128 << 20 }
+        Self { time: Duration::from_secs(120), memory_bytes: 512 << 20 }
     }
 }
 
@@ -467,6 +467,8 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
     });
     let out: String = match tokio::time::timeout(limits.time, run).await {
         Ok(Ok(Ok(out))) => out,
+        // QuickJS reports an exhausted heap only as a failed job.
+        Ok(Ok(Err(e))) if e.to_string().contains("queued job") => json!({ "error": format!("{e}, most likely the sandbox memory limit (limits.memory_mb)"), "kind": "EngineError" }).to_string(),
         Ok(Ok(Err(e))) => json!({ "error": e.to_string(), "kind": "EngineError" }).to_string(),
         Ok(Err(e)) => json!({ "error": e.to_string(), "kind": "EngineError" }).to_string(),
         Err(_) => json!({ "error": format!("flow exceeded {:?}", limits.time), "kind": "Timeout" }).to_string(),

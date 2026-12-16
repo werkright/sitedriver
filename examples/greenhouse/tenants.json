@@ -1,0 +1,4 @@
+{ "companies": [
+  { "slug": "gitlab", "name": "GitLab" },
+  { "slug": "cloudflare", "name": "Cloudflare" }
+] }

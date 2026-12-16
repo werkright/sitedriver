@@ -99,6 +99,9 @@ pub struct Limits {
     /// Wall clock budget for one run of a flow, 120 seconds when missing.
     #[serde(default)]
     pub run_seconds: Option<u32>,
+    /// Sandbox memory for one run, 512 MB when missing. Large JSON answers need room for the text and the tree.
+    #[serde(default)]
+    pub memory_mb: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

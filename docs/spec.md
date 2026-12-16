@@ -1,0 +1,143 @@
+# sitedriver/v1
+
+A site is a declarative manifest (`site.yml`) plus TypeScript flows. sitedriver runs the flows in a QuickJS sandbox hardened with SES, where the only way to reach anything is the `ctx` object. Because every effect is a host call, the engine records each run as a journal, replays it offline, paces requests and (planned) enforces approval before irreversible steps, whatever the flow code does.
+
+Status markers: **done** works today, **planned** is part of the format but not implemented yet.
+
+## Files per site
+
+```
+sites/<id>/
+  site.yml      the manifest, schema checked
+  collect.ts    flows that emit records
+  flows.ts      interactive flows (sign in checks, form submits)
+  tenants.json  optional, one entry per tenant for platform sites
+  notes.md      free text, never read by the engine
+```
+
+## The manifest
+
+`sitedriver schema` prints the JSON Schema, generated from the Rust types. `sitedriver check` validates manifests and that every declared flow is exported by its file.
+
+```yaml
+spec: sitedriver/v1
+version: 3                    # bump on every change
+sdk: 2026-12                  # the dated ctx API the flows are written against
+
+site:                         # free form identity
+  name: Example Jobs
+  kind: job-board
+urls:
+  home: https://jobs.example.com     # relative request urls resolve against it
+
+auth:                         # planned: used by ctx.http({ auth: "api" }) and sign in checks
+  api: { type: bearer, token: "{{ secrets.api_token }}" }
+
+source:                       # for collection flows
+  legal: low                  # low, medium, high, your own classification
+  interval_minutes: 360
+  max_drop: 0.5               # an app can quarantine instead of closing records when a run loses more than this share
+  mode: snapshot              # snapshot: a run lists everything open. delta: runs list what is new since input.since
+  expire_days: 30             # delta only, required: records close this many days after they were last seen
+tenants:                      # run the flow once per tenant
+  file: tenants.json          # { "companies": [ { "slug": ..., "name": ... } ] } or a bare array
+  filter: { ats: example }
+
+limits:
+  requests_per_minute: 40     # done: every live request and page load of all runs waits its turn
+  run_seconds: 600            # done: wall clock budget of one run, 120 when missing
+  memory_mb: 512              # done: sandbox memory of one run, 512 when missing
+
+flows:
+  collect:
+    file: collect.ts
+    emits: job                # the record kind, shaped by the app's Records rules
+    inputs:
+      max_pages: { type: number, optional: true }
+      since: { type: string, optional: true }
+  apply:                      # planned flows below
+    file: flows.ts
+    inputs: { job_url: { type: string }, cover_text: { type: string } }
+    approve: [cover_text]     # what a person sees before the submit
+    final: true               # one irreversible step, dry runs stop there
+    main_world: false
+
+tests:
+  replay:
+    - { flow: collect, journal: fixtures/collect.journal, expect: { records_min: 5 } }
+health:
+  schedule: daily
+```
+
+A manifest without flows is allowed (a site you only keep notes on), `check` warns.
+
+## Flows
+
+A flow is an exported async function. The engine calls it with `ctx` and the tenant or the inputs. There is no `fetch`, no timer, no `Date` and no `Math.random` in the sandbox. During development `sitedriver run` bundles TypeScript with bun, published flows ship as plain JS.
+
+```ts
+export async function collect(ctx: Ctx, tenant: Tenant) {
+  const res = await ctx.http({ url: `https://boards-api.greenhouse.io/v1/boards/${tenant.slug}/jobs?content=true` }, { gone: [404, 410] });
+  if (!Array.isArray(res.json?.jobs)) ctx.gone(`${tenant.slug} has no board`);
+  for (const j of res.json.jobs) {
+    ctx.emit("job", {
+      external_id: String(j.id),
+      url: j.absolute_url,
+      title: j.title,
+      posted_at: ctx.date(j.first_published ?? j.updated_at),
+      description: ctx.html(j.content),
+    });
+  }
+}
+```
+
+## ctx, the host SDK (`sdk: 2026-12`)
+
+Requests (done)
+
+- `http(request, rules?)`. Request fields: `method`, `url` (relative to `urls.home`), `headers`, `query`, `json`, `form`, `body`, `decode` (`json`, `xml`, `rss`, `html`, `text`). Returns `{ status, headers, text, json?, xml? }`, XML as a JSON tree (attributes as `@name`, text next to children as `#text`, repeated children as arrays). Rules: `gone: [404, 410]` ends the run as gone, `ignore: [...]` returns those statuses, `retry` and `rate_limited` retry with backoff, 429 is always treated as rate limited (honouring `retry-after`). Any other status of 400 or more fails the run. Network errors are retried. Responses are decoded by their declared charset.
+- `page_fetch(request, rules?)`. The same request and rules, sent with `fetch` from inside the browser tab's current origin (isolated world), so the page's cookies, clearance and CSRF apply. Needs a `goto` on that site first.
+
+Browser (done: `goto`, `page_fetch`. Planned: everything else in this list)
+
+- `goto(url, { timeout })` opens the page in the app's browser and returns `{ url, title, html, gate }`. With the `chrome` feature that is a real Chrome on an X display, one tab shared by all runs of a manifest, which waits out Cloudflare and Akamai interstitials and clicks the Turnstile checkbox like a person. It reads pages only through an isolated world, so page scripts cannot observe the reads. A challenge it cannot pass fails the run as `Blocked`.
+- Planned: `click(target)`, `fill(target, value, { secret })`, `choose(target, value)`, `upload(target, file)`, `scroll(target)`, `wait({ css, url, text, ms, timeout })`, `visible(target)`, all with real input events. A target is one selector or a ranked list, `text=` selects by visible text.
+- Planned: `eval({ code, world: "isolated" | "main" })`, `cookies()`, `storage(kind, key)`. Main world access is refused while a bot challenge is on the page.
+
+Human and safety (planned)
+
+- `handoff({ kind: "sign_in" | "password" | "otp" | "captcha" | "consent", message, timeout })` pauses for a person.
+- `approve(fields, { screenshot })` shows the exact values and returns a token bound to their hash. `final(token, action)` runs the irreversible step only with a matching unused token, a dry run stops there and records the payload.
+- `assert({ status, css, text, url, severity, timeout })`.
+
+Records (done)
+
+- `emit(kind, record)` outputs a record. The embedding app's `Records` rules shape it per kind (the CLI's default trims strings and drops empty values), a rejected record is dropped with its reason in the log.
+- `known(id)` is true when the app already stores a record with that id for this scope, `keep(id)` marks it still open without fetching it again. Flows that need a detail request per item call `known` first, so repeat runs only pay for new items. The answers are journaled.
+- `gone(message)` ends the run as gone, like a `gone` status rule.
+
+Clock and randomness (done)
+
+- `now()`, `random()`, `sleep(ms)`, recorded in the journal.
+
+Pure helpers (done)
+
+- `html(s)` block tags to line breaks, list items to bullets, every named and numeric entity decoded, whitespace tidied.
+- `select(html, css)` every match of a CSS selector as `{ text, raw, html, attrs }` (`text` whitespace collapsed, `raw` as is).
+- `date(v)` rfc3339, rfc2822, epoch seconds or milliseconds, or a leading `yyyy-mm-dd`, to rfc3339 UTC.
+- `iso(country)` ISO 3166 alpha 2 from a code, an English name, common German and Dutch names and short forms.
+- `pay(min, max, currency, period)` to `{ min, max, currency, period }`, currency from ISO codes, symbols or names, period from words in English, German, Dutch and French.
+- `workplace(remote, hybrid, onsite)` and `list(x)` (always an array).
+- Planned: `jq(value, expr)`, `xpath(xml, expr)`.
+
+## Journal and testing
+
+Every `ctx` call with an effect appends an entry `{ seq, call, args, result, ms }`. A journal file is `{ flow, arg, entries }`, so it replays alone.
+
+- **Replay** (done) runs the flow against a journal without network or browser. Each call must match the next entry including its arguments, a call with no entry is refused. Emitted records are compared too, so a parser change that alters output fails the replay.
+- **Dry run** (planned) runs live and stops at `final`.
+- **Health checks** (planned) run the manifest's `health` flows on a schedule, retry only network errors, and tell flaky from broken.
+
+## Embedding
+
+`sitedriver::runner::run(&RunOptions, records, browser)` runs a manifest from files. `records` is the app's `Records` implementation (`Tidy` for none), `browser` an optional `Browser` implementation: `sitedriver::chrome::Chrome` launches Chrome (feature `chrome`, on by default), an app without a browser passes `None` and `goto` fails with a clear error. `sitedriver::runtime::run` runs one flow with a prepared `Host` for apps that load specs from elsewhere.
