@@ -61,8 +61,9 @@ struct JournalFile {
     entries: Vec<Entry>,
 }
 
-/// Many sites refuse unknown clients, so requests look like a current desktop Chrome unless a flow sets its own header.
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+/// An honest client name. Claiming Chrome over a TLS handshake that is not Chrome's gets flagged by Cloudflare,
+/// sites that need a real browser go through `ctx.goto`.
+const USER_AGENT: &str = concat!("sitedriver/", env!("CARGO_PKG_VERSION"), " (+https://github.com/werkright/sitedriver)");
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
