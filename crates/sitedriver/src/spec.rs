@@ -79,6 +79,9 @@ pub struct Limits {
     pub requests_per_minute: Option<u32>,
     #[serde(default)]
     pub concurrency: Option<u32>,
+    /// Wall clock budget for one run of a flow, 120 seconds when missing.
+    #[serde(default)]
+    pub run_seconds: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

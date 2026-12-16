@@ -127,6 +127,10 @@ async fn run(
 
     let client = reqwest::Client::builder().user_agent("sitedriver").timeout(std::time::Duration::from_secs(30)).gzip(true).build()?;
     let base = manifest.urls.get("home").cloned();
+    let mut limits = Limits::default();
+    if let Some(secs) = manifest.limits.as_ref().and_then(|l| l.run_seconds) {
+        limits.time = std::time::Duration::from_secs(secs.into());
+    }
     let pacer = Pacer::new(manifest.limits.as_ref().and_then(|l| l.requests_per_minute));
     let mut sink: Box<dyn Write> = match &out {
         Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p)?)),
@@ -139,7 +143,7 @@ async fn run(
     let (mut records, mut gone, mut failed) = (0usize, 0usize, 0usize);
     for (scope, arg) in &args {
         let host = Host::new(client.clone(), pacer.clone(), base.clone(), recorded.as_ref().map(|r| r.entries.clone()));
-        let outcome = runtime::run(&code, &flow, arg, host, &Limits::default()).await?;
+        let outcome = runtime::run(&code, &flow, arg, host, &limits).await?;
         for (kind, record) in &outcome.records {
             writeln!(sink, "{}", json!({ "scope": scope, "type": kind, "record": record }))?;
         }
