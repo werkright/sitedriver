@@ -34,6 +34,8 @@ pub struct Config {
     pub extra_args: Vec<String>,
     /// `SITEDRIVER_DEBUG_PORT`, opens the DevTools port so a person can drive the window, for a one time sign in.
     pub debug_port: Option<u16>,
+    /// `SITEDRIVER_CDP_URL`, a running browser to use instead of launching one, for example `http://browser:9223`.
+    pub connect: Option<String>,
     pub window: (u32, u32),
 }
 
@@ -54,7 +56,12 @@ pub fn find_chrome() -> Option<PathBuf> {
 impl Config {
     pub fn from_env() -> Result<Self> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let chrome = var("SITEDRIVER_CHROME").map(PathBuf::from).or_else(find_chrome).context("no Chrome, Chromium or Brave found, set SITEDRIVER_CHROME")?;
+        let connect = var("SITEDRIVER_CDP_URL");
+        let chrome = match var("SITEDRIVER_CHROME").map(PathBuf::from).or_else(find_chrome) {
+            Some(c) => c,
+            None if connect.is_some() => PathBuf::new(),
+            None => anyhow::bail!("no Chrome, Chromium or Brave found, set SITEDRIVER_CHROME or SITEDRIVER_CDP_URL"),
+        };
         let proxy = var("SITEDRIVER_PROXY");
         let cache = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".cache/sitedriver");
         let egress = proxy.as_deref().map(|p| format!("browser-profile-{}", p.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>()));
@@ -66,6 +73,7 @@ impl Config {
             lang: var("SITEDRIVER_LANG").unwrap_or_else(|| "de-DE".into()),
             extra_args: var("SITEDRIVER_CHROME_ARGS").map(|a| a.split_whitespace().map(str::to_string).collect()).unwrap_or_default(),
             debug_port: var("SITEDRIVER_DEBUG_PORT").and_then(|p| p.parse().ok()),
+            connect,
             window: (1366, 900),
         })
     }
@@ -118,7 +126,11 @@ const ARGS: &[&str] = &[
 ];
 
 impl Browser {
+    /// Connects to `cfg.connect` when set, else launches Chrome with the profile.
     pub async fn launch(cfg: &Config) -> Result<Self> {
+        if let Some(url) = &cfg.connect {
+            return Self::connect(url).await;
+        }
         for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
             let _ = std::fs::remove_file(cfg.profile_dir.join(lock));
         }
@@ -142,6 +154,29 @@ impl Browser {
             b = b.port(port);
         }
         let (inner, mut handler) = chromey::Browser::launch(b.build().map_err(anyhow::Error::msg)?).await.context("launch chrome")?;
+        let handler = tokio::spawn(async move {
+            while let Some(ev) = handler.next().await {
+                if ev.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { inner, handler })
+    }
+
+    /// Chrome answers DevTools only for an IP or localhost in the Host header and reports its own internal
+    /// address in `webSocketDebuggerUrl`, so the host is resolved to an IP and the socket address rewritten.
+    async fn connect(url: &str) -> Result<Self> {
+        let parsed = reqwest::Url::parse(url).with_context(|| format!("SITEDRIVER_CDP_URL {url}"))?;
+        let host = parsed.host_str().context("SITEDRIVER_CDP_URL needs a host")?;
+        let port = parsed.port_or_known_default().unwrap_or(9222);
+        let addr = tokio::net::lookup_host((host, port)).await?.next().with_context(|| format!("cannot resolve {host}"))?;
+        let version: serde_json::Value = reqwest::get(format!("http://{addr}/json/version")).await?.json().await?;
+        let ws = version["webSocketDebuggerUrl"].as_str().context("no webSocketDebuggerUrl from the browser")?;
+        let mut ws = reqwest::Url::parse(ws)?;
+        ws.set_ip_host(addr.ip()).map_err(|()| anyhow::anyhow!("bad browser address"))?;
+        ws.set_port(Some(addr.port())).map_err(|()| anyhow::anyhow!("bad browser port"))?;
+        let (inner, mut handler) = chromey::Browser::connect(ws.to_string()).await.context("connect to the browser")?;
         let handler = tokio::spawn(async move {
             while let Some(ev) = handler.next().await {
                 if ev.is_err() {

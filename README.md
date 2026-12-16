@@ -52,6 +52,9 @@ Planned: clicks, typing and uploads with real input events, human handoff, appro
 | `SITEDRIVER_LANG` | `de-DE` |
 | `SITEDRIVER_CHROME_ARGS` | none, extra flags separated by spaces (`--no-sandbox` inside a container) |
 | `SITEDRIVER_DEBUG_PORT` | none, opens DevTools on that port so a person can sign in once |
+| `SITEDRIVER_CDP_URL` | none, connect to a running browser instead of launching one |
+
+For servers there is a browser image, `ghcr.io/werkright/sitedriver-chrome` (`docker/chrome`): headed Chrome on Xvfb, the profile on the `/profile` volume, DevTools on port 9223 of the container network. Point `SITEDRIVER_CDP_URL=http://<container>:9223` at it and the app container needs no browser.
 
 ## Embedding
 
