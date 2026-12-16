@@ -22,6 +22,6 @@ regex = "1"
 html-escape = "0.3"
 rust_iso3166 = "0.2"
 scraper = "0.29"
-reqwest = { version = "0.13", default-features = false, features = ["json", "form", "gzip", "rustls", "query"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "gzip", "rustls", "query", "charset"] }
 rquickjs = { version = "0.15", features = ["futures"] }
 tokio = { version = "1", features = ["rt", "macros", "time"] }

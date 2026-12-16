@@ -9,6 +9,7 @@ use rquickjs::prelude::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Object, Promise};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +42,8 @@ const ctx = harden({
   date: (v) => callSync('date', v === undefined ? null : v),
   pay: (min, max, currency, period) => callSync('pay', { min, max, currency, period }),
   workplace: (remote, hybrid, onsite) => callSync('workplace', { remote, hybrid, onsite }),
+  known: (id) => callSync('known', String(id)),
+  keep: (id) => { callSync('emit', { type: 'keep', record: { external_id: String(id) } }); },
   select: (html, css) => { const r = callSync('select', { html: html == null ? '' : String(html), css }); if (!Array.isArray(r)) throw new TypeError(r.error); return r; },
   list: (x) => (x == null ? [] : Array.isArray(x) ? x : [x]),
   gone: (message) => { const e = new Error(message || 'gone'); e.name = 'Gone'; throw e; },
@@ -120,15 +123,17 @@ impl Pacer {
 pub struct Host {
     client: reqwest::Client,
     pacer: Rc<Pacer>,
+    /// External ids the caller already stores for this scope, so flows skip their detail requests.
+    known: HashSet<String>,
     base_url: Option<String>,
     journal: Journal,
     records: RefCell<Vec<(String, Value)>>,
 }
 
 impl Host {
-    pub fn new(client: reqwest::Client, pacer: Rc<Pacer>, base_url: Option<String>, replay: Option<Vec<Entry>>) -> Rc<Self> {
+    pub fn new(client: reqwest::Client, pacer: Rc<Pacer>, base_url: Option<String>, known: HashSet<String>, replay: Option<Vec<Entry>>) -> Rc<Self> {
         let journal = replay.map_or_else(Journal::default, Journal::replaying);
-        Rc::new(Self { client, pacer, base_url, journal, records: RefCell::default() })
+        Rc::new(Self { client, pacer, known, base_url, journal, records: RefCell::default() })
     }
 
     async fn http(&self, args: String) -> String {
@@ -313,6 +318,12 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
                     hh.effect("sleep", json!(ms), || Value::Null)
                 }
             }))?)?;
+            let hh = h.clone();
+            raw.set("known", Function::new(ctx.clone(), move |args: String| {
+                let id: String = serde_json::from_str(&args).unwrap_or_default();
+                let live = hh.known.contains(&id);
+                hh.effect("known", json!(id), || json!(live))
+            }))?;
             raw.set("html", Function::new(ctx.clone(), pure(|v| json!(helpers::html(v.as_str().unwrap_or_default())))))?;
             raw.set("select", Function::new(ctx.clone(), pure(|v| helpers::select(v["html"].as_str().unwrap_or_default(), v["css"].as_str().unwrap_or_default()))))?;
             raw.set("iso", Function::new(ctx.clone(), pure(|v| json!(helpers::iso(v.as_str().unwrap_or_default())))))?;

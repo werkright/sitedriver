@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sitedriver::journal::Entry;
 use sitedriver::runtime::{self, Host, Limits, Pacer};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -37,6 +38,9 @@ enum Cmd {
         /// Inputs as JSON for flows without tenants.
         #[arg(long)]
         input: Option<String>,
+        /// NDJSON output of an earlier run: its job and keep ids count as known per scope.
+        #[arg(long)]
+        known: Option<PathBuf>,
         /// Records as NDJSON, stdout when missing.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -62,7 +66,7 @@ async fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Schema => println!("{}", serde_json::to_string_pretty(&sitedriver::schema())?),
         Cmd::Check { files } => check(files)?,
-        Cmd::Run { site, flow, tenants, limit, input, out, journal, replay } => run(&site, flow, tenants, limit, input, out, journal, replay).await?,
+        Cmd::Run { site, flow, tenants, limit, input, known, out, journal, replay } => run(&site, flow, tenants, limit, input, known, out, journal, replay).await?,
     }
     Ok(())
 }
@@ -96,6 +100,7 @@ async fn run(
     tenants: Option<PathBuf>,
     limit: Option<usize>,
     input: Option<String>,
+    known: Option<PathBuf>,
     out: Option<PathBuf>,
     journal_dir: Option<PathBuf>,
     replay: Option<PathBuf>,
@@ -127,6 +132,15 @@ async fn run(
 
     let client = reqwest::Client::builder().user_agent("sitedriver").timeout(std::time::Duration::from_secs(30)).gzip(true).build()?;
     let base = manifest.urls.get("home").cloned();
+    let mut known_ids: HashMap<String, HashSet<String>> = HashMap::new();
+    if let Some(p) = &known {
+        for line in std::fs::read_to_string(p).with_context(|| p.display().to_string())?.lines() {
+            let v: Value = serde_json::from_str(line)?;
+            if let (Some(scope), Some(id)) = (v["scope"].as_str(), v["record"]["external_id"].as_str()) {
+                known_ids.entry(scope.to_string()).or_default().insert(id.to_string());
+            }
+        }
+    }
     let mut limits = Limits::default();
     if let Some(secs) = manifest.limits.as_ref().and_then(|l| l.run_seconds) {
         limits.time = std::time::Duration::from_secs(secs.into());
@@ -142,7 +156,7 @@ async fn run(
     let started = Instant::now();
     let (mut records, mut gone, mut failed) = (0usize, 0usize, 0usize);
     for (scope, arg) in &args {
-        let host = Host::new(client.clone(), pacer.clone(), base.clone(), recorded.as_ref().map(|r| r.entries.clone()));
+        let host = Host::new(client.clone(), pacer.clone(), base.clone(), known_ids.remove(scope).unwrap_or_default(), recorded.as_ref().map(|r| r.entries.clone()));
         let outcome = runtime::run(&code, &flow, arg, host, &limits).await?;
         for (kind, record) in &outcome.records {
             writeln!(sink, "{}", json!({ "scope": scope, "type": kind, "record": record }))?;
