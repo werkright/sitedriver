@@ -107,3 +107,18 @@ pub fn pay(min: &Value, max: &Value, currency: &Value, period: &Value) -> Value 
     let currency = currency.as_str().map(str::trim).filter(|c| !c.is_empty()).map(str::to_uppercase);
     json!({ "min": lo, "max": hi, "currency": currency, "period": period })
 }
+
+/// Elements of an html document or fragment matching a CSS selector, with their text, inner html and attributes.
+pub fn select(html: &str, css: &str) -> Value {
+    let Ok(selector) = scraper::Selector::parse(css) else { return json!({ "error": format!("bad selector {css}") }) };
+    let doc = scraper::Html::parse_document(html);
+    let found: Vec<Value> = doc
+        .select(&selector)
+        .map(|el| {
+            let text = el.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+            let attrs: serde_json::Map<String, Value> = el.value().attrs().map(|(k, v)| (k.to_string(), json!(v))).collect();
+            json!({ "text": text, "html": el.inner_html(), "attrs": attrs })
+        })
+        .collect();
+    json!(found)
+}

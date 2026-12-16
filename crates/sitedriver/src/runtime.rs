@@ -41,6 +41,7 @@ const ctx = harden({
   date: (v) => callSync('date', v === undefined ? null : v),
   pay: (min, max, currency, period) => callSync('pay', { min, max, currency, period }),
   workplace: (remote, hybrid, onsite) => callSync('workplace', { remote, hybrid, onsite }),
+  select: (html, css) => { const r = callSync('select', { html: html == null ? '' : String(html), css }); if (!Array.isArray(r)) throw new TypeError(r.error); return r; },
   list: (x) => (x == null ? [] : Array.isArray(x) ? x : [x]),
   gone: (message) => { const e = new Error(message || 'gone'); e.name = 'Gone'; throw e; },
 });
@@ -313,6 +314,7 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
                 }
             }))?)?;
             raw.set("html", Function::new(ctx.clone(), pure(|v| json!(helpers::html(v.as_str().unwrap_or_default())))))?;
+            raw.set("select", Function::new(ctx.clone(), pure(|v| helpers::select(v["html"].as_str().unwrap_or_default(), v["css"].as_str().unwrap_or_default()))))?;
             raw.set("iso", Function::new(ctx.clone(), pure(|v| json!(helpers::iso(v.as_str().unwrap_or_default())))))?;
             raw.set("date", Function::new(ctx.clone(), pure(|v| json!(helpers::date(&v)))))?;
             raw.set("pay", Function::new(ctx.clone(), pure(|v| helpers::pay(&v["min"], &v["max"], &v["currency"], &v["period"]))))?;
