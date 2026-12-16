@@ -30,6 +30,10 @@ pub struct Config {
     pub display: String,
     /// `SITEDRIVER_LANG`, else de-DE.
     pub lang: String,
+    /// `SITEDRIVER_CHROME_ARGS`, extra flags separated by spaces, for example `--no-sandbox` inside a container.
+    pub extra_args: Vec<String>,
+    /// `SITEDRIVER_DEBUG_PORT`, opens the DevTools port so a person can drive the window, for a one time sign in.
+    pub debug_port: Option<u16>,
     pub window: (u32, u32),
 }
 
@@ -60,6 +64,8 @@ impl Config {
             proxy,
             display: var("SITEDRIVER_DISPLAY").unwrap_or_else(|| ":99".into()),
             lang: var("SITEDRIVER_LANG").unwrap_or_else(|| "de-DE".into()),
+            extra_args: var("SITEDRIVER_CHROME_ARGS").map(|a| a.split_whitespace().map(str::to_string).collect()).unwrap_or_default(),
+            debug_port: var("SITEDRIVER_DEBUG_PORT").and_then(|p| p.parse().ok()),
             window: (1366, 900),
         })
     }
@@ -128,6 +134,12 @@ impl Browser {
             .env("DISPLAY", cfg.display.clone());
         if let Some(p) = &cfg.proxy {
             b = b.arg(format!("--proxy-server={p}"));
+        }
+        for a in &cfg.extra_args {
+            b = b.arg(a.clone());
+        }
+        if let Some(port) = cfg.debug_port {
+            b = b.port(port);
         }
         let (inner, mut handler) = chromey::Browser::launch(b.build().map_err(anyhow::Error::msg)?).await.context("launch chrome")?;
         let handler = tokio::spawn(async move {

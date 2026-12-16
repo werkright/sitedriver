@@ -50,6 +50,8 @@ Planned: clicks, typing and uploads with real input events, human handoff, appro
 | `SITEDRIVER_PROXY` | none |
 | `SITEDRIVER_DISPLAY` | `:99` |
 | `SITEDRIVER_LANG` | `de-DE` |
+| `SITEDRIVER_CHROME_ARGS` | none, extra flags separated by spaces (`--no-sandbox` inside a container) |
+| `SITEDRIVER_DEBUG_PORT` | none, opens DevTools on that port so a person can sign in once |
 
 ## Embedding
 
