@@ -21,7 +21,7 @@ pub fn check(m: &Manifest, dir: Option<&Path>) -> Vec<Problem> {
         out.push(error("sdk", format!("{:?} is not a dated API like 2026-12", m.sdk)));
     }
     if m.flows.is_empty() {
-        out.push(error("flows", "declares no flow".into()));
+        out.push(Problem { path: "flows".into(), message: "declares no flow yet, notes only".into(), warning: true });
     }
     if let Some(src) = &m.source
         && src.mode == crate::spec::Mode::Delta
