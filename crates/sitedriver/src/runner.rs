@@ -117,7 +117,11 @@ impl Site {
 
     /// Runs the flow for one scope, live or (with `replay`) against a journal.
     pub async fn run(&self, shared: &Rc<Shared>, arg: &Value, known: HashSet<String>, replay: Option<Vec<Entry>>) -> Result<runtime::Outcome> {
-        let host = Host::new(shared.clone(), known, replay);
+        self.run_on(Host::new(shared.clone(), known, replay), arg).await
+    }
+
+    /// Runs the flow on a host the caller keeps, so it can take records while the run goes on.
+    pub async fn run_on(&self, host: Rc<Host>, arg: &Value) -> Result<runtime::Outcome> {
         runtime::run(&self.code, &self.flow, arg, host, &self.limits).await
     }
 }

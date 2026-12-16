@@ -199,6 +199,12 @@ pub struct Host {
 }
 
 impl Host {
+    /// The records emitted since the last take. An app can take them while the flow still runs, to store a long
+    /// run in batches; the outcome then holds only the rest.
+    pub fn take_records(&self) -> Vec<(String, Value)> {
+        std::mem::take(&mut *self.records.borrow_mut())
+    }
+
     pub fn new(shared: Rc<Shared>, known: HashSet<String>, replay: Option<Vec<Entry>>) -> Rc<Self> {
         let journal = replay.map_or_else(Journal::default, Journal::replaying);
         Rc::new(Self { shared, known, journal, records: RefCell::default() })
@@ -505,7 +511,7 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
         Some(err) => Err(Failure { kind: parsed["kind"].as_str().unwrap_or("Error").into(), message: err.as_str().unwrap_or_default().into() }),
         None => Ok(parsed["ok"].clone()),
     };
-    Ok(Outcome { records: host.records.borrow().clone(), journal: host.journal.entries(), result, unused: host.journal.leftover() })
+    Ok(Outcome { records: host.take_records(), journal: host.journal.entries(), result, unused: host.journal.leftover() })
 }
 
 fn now_ms() -> u64 {
