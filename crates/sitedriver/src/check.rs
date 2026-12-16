@@ -23,6 +23,12 @@ pub fn check(m: &Manifest, dir: Option<&Path>) -> Vec<Problem> {
     if m.flows.is_empty() {
         out.push(error("flows", "declares no flow".into()));
     }
+    if let Some(src) = &m.source
+        && src.mode == crate::spec::Mode::Delta
+        && src.expire_days.is_none()
+    {
+        out.push(error("source.expire_days", "a delta source needs expire_days, nothing else closes its records".into()));
+    }
     for (name, flow) in &m.flows {
         let at = format!("flows.{name}");
         for field in &flow.approve {

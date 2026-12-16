@@ -60,6 +60,22 @@ pub struct Source {
     /// Share of open records a run may lose before the source is quarantined instead of closing them.
     #[serde(default)]
     pub max_drop: Option<f32>,
+    #[serde(default)]
+    pub mode: Mode,
+    /// Delta mode only: days after its last sighting a record counts as closed.
+    #[serde(default)]
+    pub expire_days: Option<u32>,
+}
+
+/// How a run's records relate to what the source has open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Every run lists everything open, so a record missing from a run is closed.
+    #[default]
+    Snapshot,
+    /// Runs list only what is new or changed since `input.since`, records close by `expire_days`.
+    Delta,
 }
 
 /// Run a flow once per company, read from a list file.
