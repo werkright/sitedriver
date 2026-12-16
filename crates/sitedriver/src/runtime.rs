@@ -122,29 +122,44 @@ impl Pacer {
     }
 }
 
-/// What every run of one manifest shares: the http client, the request pacing and the browser tab.
+pub type LocalFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
+
+/// Shapes the records a flow emits. The app embedding sitedriver owns its record types, so it decides what a
+/// record of each kind must look like. `Err` drops the record with that reason.
+pub trait Records {
+    fn normalize(&self, kind: &str, record: Value) -> Result<Value, String>;
+}
+
+/// Strings trimmed, empty strings and nulls dropped, for every kind. The default when an app brings nothing.
+pub struct Tidy;
+
+impl Records for Tidy {
+    fn normalize(&self, _kind: &str, record: Value) -> Result<Value, String> {
+        Ok(tidy(record))
+    }
+}
+
+/// A real browser behind `ctx.goto` and `ctx.page_fetch`. The server launches its own Chrome (feature `chrome`),
+/// an agent can drive the user's browser through an extension instead.
+pub trait Browser {
+    /// Opens `url`, gets past interstitials, returns `{ url, title, html, gate: { kind, ... } }`.
+    fn goto<'a>(&'a self, url: &'a str, timeout: Duration) -> LocalFuture<'a, Result<Value, String>>;
+    /// `fetch` inside the current page's origin with its cookies, returns `{ status, headers, text }`.
+    fn fetch<'a>(&'a self, method: &'a str, url: &'a str, headers: &'a Value, body: Option<&'a str>) -> LocalFuture<'a, Result<Value, String>>;
+}
+
+/// What every run of one manifest shares: the http client, request pacing, the record rules and the browser.
 pub struct Shared {
     pub client: reqwest::Client,
     pub pacer: Rc<Pacer>,
     pub base_url: Option<String>,
-    /// Started on the first browser call of any run and kept for the rest.
-    tab: RefCell<Option<Rc<(sitedriver_browser::Browser, sitedriver_browser::Tab)>>>,
+    pub records: Rc<dyn Records>,
+    pub browser: Option<Rc<dyn Browser>>,
 }
 
 impl Shared {
-    pub fn new(client: reqwest::Client, pacer: Rc<Pacer>, base_url: Option<String>) -> Rc<Self> {
-        Rc::new(Self { client, pacer, base_url, tab: RefCell::default() })
-    }
-
-    async fn tab(&self) -> anyhow::Result<Rc<(sitedriver_browser::Browser, sitedriver_browser::Tab)>> {
-        if let Some(t) = self.tab.borrow().clone() {
-            return Ok(t);
-        }
-        let browser = sitedriver_browser::Browser::launch(&sitedriver_browser::Config::from_env()?).await?;
-        let tab = browser.tab().await?;
-        let t = Rc::new((browser, tab));
-        *self.tab.borrow_mut() = Some(t.clone());
-        Ok(t)
+    fn browser(&self) -> Result<&Rc<dyn Browser>, String> {
+        self.browser.as_ref().ok_or_else(|| "this host has no browser, ctx.goto and ctx.page_fetch are unavailable".to_string())
     }
 
     fn resolve(&self, url: &str) -> String {
@@ -209,12 +224,12 @@ impl Host {
         let secs = args["timeout"].as_u64().unwrap_or(60);
         let raw = match self.recorded("goto", &args, async {
             self.shared.pacer.turn().await;
-            match self.shared.tab().await {
-                Ok(t) => match t.1.goto(&url, Duration::from_secs(secs)).await {
+            match self.shared.browser() {
+                Ok(b) => match b.goto(&url, Duration::from_secs(secs)).await {
                     Ok(v) => json!({ "ok": v }),
                     Err(e) => json!({ "error": format!("{url}: {e}"), "kind": "BrowserError" }),
                 },
-                Err(e) => json!({ "error": format!("browser: {e:#}"), "kind": "BrowserError" }),
+                Err(e) => json!({ "error": e, "kind": "BrowserError" }),
             }
         }).await {
             Ok(raw) => raw,
@@ -244,12 +259,13 @@ impl Host {
         }
         let raw = match self.recorded("page_fetch", &args, async {
             self.shared.pacer.turn().await;
-            match self.shared.tab().await {
-                Ok(t) => {
-                    let r = t.1.fetch(&req.method.to_uppercase(), &url, &headers, body.as_deref()).await;
-                    if r["status"].is_u64() { json!({ "ok": r }) } else { json!({ "error": format!("{url}: fetch in page failed"), "kind": "NetworkError" }) }
-                }
-                Err(e) => json!({ "error": format!("browser: {e:#}"), "kind": "BrowserError" }),
+            match self.shared.browser() {
+                Ok(b) => match b.fetch(&req.method.to_uppercase(), &url, &headers, body.as_deref()).await {
+                    Ok(r) if r["status"].is_u64() => json!({ "ok": r }),
+                    Ok(_) => json!({ "error": format!("{url}: fetch in page failed"), "kind": "NetworkError" }),
+                    Err(e) => json!({ "error": format!("{url}: {e}"), "kind": "BrowserError" }),
+                },
+                Err(e) => json!({ "error": e, "kind": "BrowserError" }),
             }
         }).await {
             Ok(raw) => raw,
@@ -321,23 +337,10 @@ impl Host {
         if kind.is_empty() || !args["record"].is_object() {
             return envelope_err("TypeError", "ctx.emit(type, record) needs a type name and an object");
         }
-        let mut record = if kind == "job" { tidy(args["record"].clone()) } else { args["record"].clone() };
-        if kind == "job"
-            && let Some(raw) = record["employment_type"].as_str()
-        {
-            let (normal, unknown) = helpers::employment(raw);
-            if !unknown.is_empty() {
-                eprintln!("employment_type {unknown:?} is not in the werkright set, dropped");
-            }
-            if let Some(m) = record.as_object_mut() {
-                if normal.is_empty() {
-                    m.remove("employment_type");
-                } else {
-                    m.insert("employment_type".into(), json!(normal));
-                }
-            }
+        match self.shared.records.normalize(&kind, args["record"].clone()) {
+            Ok(record) => self.records.borrow_mut().push((kind.clone(), record)),
+            Err(why) => eprintln!("{kind} record dropped: {why}"),
         }
-        self.records.borrow_mut().push((kind, record));
         // In replay the recorded output is the expectation, so a parser change that alters a record fails too.
         if self.journal.is_replay() {
             return match self.journal.next("emit", &args) {
@@ -363,8 +366,8 @@ impl Host {
     }
 }
 
-/// Job records get the same hygiene whatever the flow does: strings trimmed, empty strings and nulls dropped.
-fn tidy(v: Value) -> Value {
+/// Strings trimmed, empty strings and nulls dropped, recursively.
+pub fn tidy(v: Value) -> Value {
     match v {
         Value::String(s) => Value::String(s.trim().to_string()),
         Value::Array(items) => Value::Array(items.into_iter().map(tidy).filter(|x| !matches!(x, Value::String(s) if s.is_empty()) && !x.is_null()).collect()),

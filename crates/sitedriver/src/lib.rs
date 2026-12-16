@@ -1,10 +1,14 @@
 //! sitedriver runs site flows: TypeScript functions against a host SDK (`ctx`), declared by a manifest. Every effect
 //! is a host call, so the engine records, replays and guards all of them. This crate holds the manifest format, the
-//! SDK argument types and the checks.
+//! SDK argument types, the checks, the sandboxed runtime and a file based runner. Record types and the browser are
+//! traits, so the embedding app brings its own record rules and, with feature `chrome`, a launched Chrome.
 
 pub mod check;
+#[cfg(feature = "chrome")]
+pub mod chrome;
 pub mod helpers;
 pub mod journal;
+pub mod runner;
 pub mod runtime;
 pub mod spec;
 pub mod xml;

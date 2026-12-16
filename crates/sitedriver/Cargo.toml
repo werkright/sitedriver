@@ -1,14 +1,18 @@
 [package]
 name = "sitedriver"
 version = "0.1.0"
-description = "Declarative site flows: HTTP and browser steps, captures, asserts and fixtures, defined as data"
+description = "Site flows as TypeScript against a sandboxed host SDK, with recorded journals, offline replay and a real browser tier"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["chrome"]
+chrome = ["dep:sitedriver-browser"]
+
 [dependencies]
 anyhow.workspace = true
-sitedriver-browser.workspace = true
+sitedriver-browser = { workspace = true, optional = true }
 clap.workspace = true
 indexmap.workspace = true
 schemars.workspace = true

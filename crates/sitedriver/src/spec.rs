@@ -141,7 +141,7 @@ pub struct FlowDecl {
     pub file: String,
     #[serde(default)]
     pub needs: Needs,
-    /// Record type the flow emits, `job` is validated against werkright-core `RawJob`.
+    /// Record type the flow emits, the embedding app's `Records` rules shape it.
     #[serde(default)]
     pub emits: Option<String>,
     #[serde(default)]

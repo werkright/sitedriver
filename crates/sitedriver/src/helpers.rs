@@ -1,4 +1,4 @@
-//! Pure helpers flows reach through `ctx`, with no effects. Ported from the werkright crawler so both agree.
+//! Pure helpers flows reach through `ctx`, with no effects.
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -96,7 +96,7 @@ pub fn workplace(remote: Option<bool>, hybrid: Option<bool>, onsite: Option<bool
     }
 }
 
-/// Min and max (numbers or numeric strings), currency and a period word to a werkright-core Pay shape.
+/// Min and max (numbers or numeric strings), currency and a period word to `{ min, max, currency, period }`.
 pub fn pay(min: &Value, max: &Value, currency: &Value, period: &Value) -> Value {
     let num = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|x| x.parse().ok())).filter(|x| *x > 0.0);
     let (lo, hi) = (num(min), num(max));
@@ -146,34 +146,6 @@ pub fn currency_code(raw: &str) -> Option<String> {
         _ => return None,
     };
     Some(code.into())
-}
-
-const EMPLOYMENT: &[(&str, &[&str])] = &[
-    ("permanent", &["permanent", "festanstellung", "festangestellt", "unbefristet", "direct_hire", "direct hire", "perm", "employment", "pv", "vast dienstverband", "vaste baan", "cdi", "indefinido", "contrato indefinido", "正社員"]),
-    ("temporary", &["temporary", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary_employment", "interim", "seasonal", "fixed_term", "fixed-term", "cdd", "intérim", "uitzend", "temporal", "派遣", "契約社員"]),
-    ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b", "detachering", "opdracht", "mission", "freelance contract", "consulting"]),
-    ("freelance", &["freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "self-employed", "zzp", "indépendant", "autónomo", "業務委託", "mission freelance"]),
-    ("internship", &["internship", "intern", "praktikum", "stage", "stagiaire", "prácticas", "インターン"]),
-    ("apprenticeship", &["apprenticeship", "ausbildung", "trainee"]),
-    ("working_student", &["working_student", "working student", "werkstudent", "werkstudentin"]),
-    ("full_time", &["full_time", "full-time", "full time", "fulltime", "vollzeit", "ft", "voltijd", "temps plein", "jornada completa"]),
-    ("part_time", &["part_time", "part-time", "part time", "parttime", "teilzeit", "pt", "deeltijd", "temps partiel", "media jornada"]),
-];
-
-/// Maps each comma separated employment type to the fixed werkright set. Unknown parts come back in the error list.
-pub fn employment(raw: &str) -> (String, Vec<String>) {
-    let mut out: Vec<&str> = Vec::new();
-    let mut unknown = Vec::new();
-    // Recruitee style codes join hours and contract, like fulltime_fixed_term.
-    let raw = raw.to_lowercase().replace("fulltime_", "fulltime,").replace("parttime_", "parttime,");
-    for part in raw.split([',', '/', ';']).map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) {
-        match EMPLOYMENT.iter().find(|(_, words)| words.contains(&part.as_str())) {
-            Some((name, _)) if !out.contains(name) => out.push(name),
-            Some(_) => {}
-            None => unknown.push(part),
-        }
-    }
-    (out.join(", "), unknown)
 }
 
 const PERIODS: &[(&str, &[&str])] = &[
