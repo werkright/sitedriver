@@ -61,6 +61,9 @@ struct JournalFile {
     entries: Vec<Entry>,
 }
 
+/// Many sites refuse unknown clients, so requests look like a current desktop Chrome unless a flow sets its own header.
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     match Cli::parse().cmd {
@@ -130,7 +133,7 @@ async fn run(
         vec![("input".into(), input.as_deref().map(serde_json::from_str).transpose()?.unwrap_or(json!({})))]
     };
 
-    let client = reqwest::Client::builder().user_agent("sitedriver").timeout(std::time::Duration::from_secs(30)).gzip(true).build()?;
+    let client = reqwest::Client::builder().user_agent(USER_AGENT).timeout(std::time::Duration::from_secs(30)).gzip(true).build()?;
     let base = manifest.urls.get("home").cloned();
     let mut known_ids: HashMap<String, HashSet<String>> = HashMap::new();
     if let Some(p) = &known {
