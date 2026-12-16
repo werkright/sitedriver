@@ -105,7 +105,7 @@ pub fn pay(min: &Value, max: &Value, currency: &Value, period: &Value) -> Value 
     }
     let p = period.as_str().unwrap_or_default().to_lowercase();
     let period = ["hour", "day", "week", "month", "year"].into_iter().find(|k| p.contains(k) || (*k == "year" && p.contains("annual")));
-    let currency = currency.as_str().map(str::trim).filter(|c| !c.is_empty()).map(str::to_uppercase);
+    let currency = currency.as_str().and_then(currency_code);
     json!({ "min": lo, "max": hi, "currency": currency, "period": period })
 }
 
@@ -122,4 +122,55 @@ pub fn select(html: &str, css: &str) -> Value {
         })
         .collect();
     json!(found)
+}
+
+/// Currency symbol, name or code to ISO 4217.
+pub fn currency_code(raw: &str) -> Option<String> {
+    let v = raw.trim();
+    let code = match v.to_lowercase().as_str() {
+        "" => return None,
+        "€" | "euro" | "euros" => "EUR",
+        "$" | "us$" | "usd$" | "dollar" | "us dollar" => "USD",
+        "£" | "pound" | "pounds" | "gbp£" => "GBP",
+        "¥" | "yen" | "jp¥" => "JPY",
+        "₹" | "rupee" | "rupees" => "INR",
+        "c$" | "ca$" => "CAD",
+        "a$" | "au$" => "AUD",
+        "nz$" => "NZD",
+        "s$" => "SGD",
+        "hk$" => "HKD",
+        "r$" => "BRL",
+        "chf" | "fr." | "sfr" | "swiss franc" | "swiss francs" | "franken" => "CHF",
+        "zł" | "zloty" => "PLN",
+        "kr" | "sek" => "SEK",
+        other if other.len() == 3 && other.chars().all(|c| c.is_ascii_alphabetic()) => return Some(other.to_uppercase()),
+        _ => return None,
+    };
+    Some(code.into())
+}
+
+const EMPLOYMENT: &[(&str, &[&str])] = &[
+    ("permanent", &["permanent", "festanstellung", "festangestellt", "unbefristet", "direct_hire", "direct hire", "perm", "employment", "pv"]),
+    ("temporary", &["temporary", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary_employment", "interim", "seasonal"]),
+    ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b"]),
+    ("freelance", &["freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "self-employed"]),
+    ("internship", &["internship", "intern", "praktikum"]),
+    ("apprenticeship", &["apprenticeship", "ausbildung", "trainee"]),
+    ("working_student", &["working_student", "working student", "werkstudent", "werkstudentin"]),
+    ("full_time", &["full_time", "full-time", "full time", "fulltime", "vollzeit", "ft"]),
+    ("part_time", &["part_time", "part-time", "part time", "parttime", "teilzeit", "pt"]),
+];
+
+/// Maps each comma separated employment type to the fixed werkright set. Unknown parts come back in the error list.
+pub fn employment(raw: &str) -> (String, Vec<String>) {
+    let mut out: Vec<&str> = Vec::new();
+    let mut unknown = Vec::new();
+    for part in raw.split([',', '/', ';']).map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) {
+        match EMPLOYMENT.iter().find(|(_, words)| words.contains(&part.as_str())) {
+            Some((name, _)) if !out.contains(name) => out.push(name),
+            Some(_) => {}
+            None => unknown.push(part),
+        }
+    }
+    (out.join(", "), unknown)
 }

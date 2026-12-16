@@ -220,7 +220,22 @@ impl Host {
         if kind.is_empty() || !args["record"].is_object() {
             return envelope_err("TypeError", "ctx.emit(type, record) needs a type name and an object");
         }
-        let record = if kind == "job" { tidy(args["record"].clone()) } else { args["record"].clone() };
+        let mut record = if kind == "job" { tidy(args["record"].clone()) } else { args["record"].clone() };
+        if kind == "job"
+            && let Some(raw) = record["employment_type"].as_str()
+        {
+            let (normal, unknown) = helpers::employment(raw);
+            if !unknown.is_empty() {
+                eprintln!("employment_type {unknown:?} is not in the werkright set, dropped");
+            }
+            if let Some(m) = record.as_object_mut() {
+                if normal.is_empty() {
+                    m.remove("employment_type");
+                } else {
+                    m.insert("employment_type".into(), json!(normal));
+                }
+            }
+        }
         self.records.borrow_mut().push((kind, record));
         // In replay the recorded output is the expectation, so a parser change that alters a record fails too.
         if self.journal.is_replay() {
