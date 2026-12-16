@@ -169,6 +169,9 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
         }
     }
     sink.flush()?;
+    if let Some(b) = &shared.browser {
+        b.close().await;
+    }
     eprintln!("{} runs, {records} records, {gone} gone, {failed} failed, {:.1}s", args.len(), started.elapsed().as_secs_f32());
     Ok(Summary { runs: args.len(), records, gone, failed })
 }

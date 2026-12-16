@@ -192,6 +192,11 @@ impl Browser {
         Ok(Tab { page: self.inner.new_page("about:blank").await? })
     }
 
+    /// Ends this connection and leaves the browser running, for browsers reached with `SITEDRIVER_CDP_URL`.
+    pub fn disconnect(self) {
+        self.handler.abort();
+    }
+
     pub async fn close(self) -> Result<()> {
         self.inner.close().await?;
         let _ = self.handler.await;

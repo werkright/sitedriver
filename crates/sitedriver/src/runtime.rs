@@ -146,6 +146,10 @@ pub trait Browser {
     fn goto<'a>(&'a self, url: &'a str, timeout: Duration) -> LocalFuture<'a, Result<Value, String>>;
     /// `fetch` inside the current page's origin with its cookies, returns `{ status, headers, text }`.
     fn fetch<'a>(&'a self, method: &'a str, url: &'a str, headers: &'a Value, body: Option<&'a str>) -> LocalFuture<'a, Result<Value, String>>;
+    /// Releases what this handle opened (its tab). Runs that share a browser each take their own handle.
+    fn close(&self) -> LocalFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// What every run of one manifest shares: the http client, request pacing, the record rules and the browser.
