@@ -1,0 +1,48 @@
+spec: sitedriver/v1
+version: 1
+urls:
+  home: https://jobs.example.com
+auth:
+  web:
+    type: login_flow
+    flow: sign_in
+    test: { url: /account, css: "a[href*='logout']" }
+flows:
+  signed_in:
+    needs: { identity: user_session, browser: true }
+    steps:
+      - browser.goto: "{{ site.urls.home }}/account"
+      - assert: { css: ["a[href*='logout']", "text=Sign out"] }
+  sign_in:
+    needs: { identity: user_session, browser: true }
+    steps:
+      - browser.goto: "{{ site.urls.home }}/login"
+      - handoff: { kind: sign_in, message: "Sign in to jobs.example.com in this tab" }
+      - assert: { css: "a[href*='logout']", timeout: 5m }
+  jobs_in_app_state:
+    needs: { identity: user_session, browser: true }
+    steps:
+      - browser.goto: "{{ site.urls.home }}/search?q={{ inputs.query }}"
+      - browser.wait: { css: "[data-job-id]" }
+      - browser.eval: { file: read-jobs.js, await: true }
+        for_each: { items: { jq: ".[]" } }
+        steps:
+          - emit:
+              type: job
+              map:
+                external_id: { jq: ".id" }
+                url: { jq: ".url" }
+                title: { jq: ".title" }
+  apply:
+    needs: { identity: user_session, browser: true }
+    steps:
+      - run: signed_in
+      - browser.goto: "{{ inputs.job_url }}"
+      - browser.click: { target: ["button.apply", "text=Apply"] }
+      - browser.fill: { target: "textarea[name=message]", value: "{{ inputs.cover_text }}" }
+      - browser.upload: { target: "input[type=file]", file: "{{ inputs.cv_path }}" }
+        when: { visible: "input[type=file]" }
+      - approve: { fields: [cover_text, cv_path], screenshot: true }
+      - browser.click: { target: ["button[type=submit]", "text=Send application"] }
+        final: true
+      - assert: { text: ["Thank you", "Application sent"], timeout: 30s }
