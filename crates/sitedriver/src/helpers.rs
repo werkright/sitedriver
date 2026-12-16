@@ -9,7 +9,7 @@ static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").unwrap
 static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<li\b[^>]*>").unwrap());
 static BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</?(?:br|p|div|h[1-6]|tr|ul|ol|li|section|article|blockquote)\b[^>]*>").unwrap());
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\S\n]+").unwrap());
-static BEFORE_PUNCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" +([,.;:!?)])").unwrap());
+static BEFORE_PUNCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" +([,.;:!?)])(\s|$)").unwrap());
 static BLANK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
 
 pub fn decode(x: &str) -> String {
@@ -24,7 +24,7 @@ pub fn html(input: &str) -> String {
     let text = decode(&TAG.replace_all(&blocks, " "));
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     let joined = SPACES.replace_all(&lines.join("\n"), " ").lines().map(str::trim).collect::<Vec<_>>().join("\n");
-    let tidy = BEFORE_PUNCT.replace_all(&joined, "$1");
+    let tidy = BEFORE_PUNCT.replace_all(&joined, "$1$2");
     BLANK.replace_all(&tidy, "\n\n").trim().to_string()
 }
 
@@ -103,8 +103,7 @@ pub fn pay(min: &Value, max: &Value, currency: &Value, period: &Value) -> Value 
     if lo.is_none() && hi.is_none() {
         return Value::Null;
     }
-    let p = period.as_str().unwrap_or_default().to_lowercase();
-    let period = ["hour", "day", "week", "month", "year"].into_iter().find(|k| p.contains(k) || (*k == "year" && p.contains("annual")));
+    let period = period.as_str().and_then(period_word);
     let currency = currency.as_str().and_then(currency_code);
     json!({ "min": lo, "max": hi, "currency": currency, "period": period })
 }
@@ -118,7 +117,7 @@ pub fn select(html: &str, css: &str) -> Value {
         .map(|el| {
             let text = el.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
             let attrs: serde_json::Map<String, Value> = el.value().attrs().map(|(k, v)| (k.to_string(), json!(v))).collect();
-            json!({ "text": text, "html": el.inner_html(), "attrs": attrs })
+            json!({ "text": text, "raw": el.text().collect::<String>(), "html": el.inner_html(), "attrs": attrs })
         })
         .collect();
     json!(found)
@@ -150,15 +149,15 @@ pub fn currency_code(raw: &str) -> Option<String> {
 }
 
 const EMPLOYMENT: &[(&str, &[&str])] = &[
-    ("permanent", &["permanent", "festanstellung", "festangestellt", "unbefristet", "direct_hire", "direct hire", "perm", "employment", "pv"]),
-    ("temporary", &["temporary", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary_employment", "interim", "seasonal", "fixed_term", "fixed-term"]),
-    ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b"]),
-    ("freelance", &["freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "self-employed"]),
-    ("internship", &["internship", "intern", "praktikum"]),
+    ("permanent", &["permanent", "festanstellung", "festangestellt", "unbefristet", "direct_hire", "direct hire", "perm", "employment", "pv", "vast dienstverband", "vaste baan", "cdi", "indefinido", "contrato indefinido", "正社員"]),
+    ("temporary", &["temporary", "temp", "befristet", "zeitarbeit", "arbeitnehmerüberlassung", "anü", "aü", "temporary_employment", "interim", "seasonal", "fixed_term", "fixed-term", "cdd", "intérim", "uitzend", "temporal", "派遣", "契約社員"]),
+    ("contract", &["contract", "contractor", "contracting", "projekt", "project", "b2b", "detachering", "opdracht", "mission", "freelance contract"]),
+    ("freelance", &["freelance", "freelancer", "freiberuflich", "freiberufler", "selbstständig", "self-employed", "zzp", "indépendant", "autónomo", "業務委託"]),
+    ("internship", &["internship", "intern", "praktikum", "stage", "stagiaire", "prácticas", "インターン"]),
     ("apprenticeship", &["apprenticeship", "ausbildung", "trainee"]),
     ("working_student", &["working_student", "working student", "werkstudent", "werkstudentin"]),
-    ("full_time", &["full_time", "full-time", "full time", "fulltime", "vollzeit", "ft"]),
-    ("part_time", &["part_time", "part-time", "part time", "parttime", "teilzeit", "pt"]),
+    ("full_time", &["full_time", "full-time", "full time", "fulltime", "vollzeit", "ft", "voltijd", "temps plein", "jornada completa"]),
+    ("part_time", &["part_time", "part-time", "part time", "parttime", "teilzeit", "pt", "deeltijd", "temps partiel", "media jornada"]),
 ];
 
 /// Maps each comma separated employment type to the fixed werkright set. Unknown parts come back in the error list.
@@ -175,4 +174,19 @@ pub fn employment(raw: &str) -> (String, Vec<String>) {
         }
     }
     (out.join(", "), unknown)
+}
+
+const PERIODS: &[(&str, &[&str])] = &[
+    ("hour", &["hour", "hr", "stunde", "std", "uur", "heure"]),
+    ("day", &["day", "daily", "tag", "pt", "dag", "jour"]),
+    ("week", &["week", "woche", "semaine"]),
+    ("month", &["month", "monat", "maand", "mois"]),
+    ("year", &["year", "annual", "annum", "yearly", "jahr", "p.a", "jaar", "an"]),
+];
+
+/// Pay period word in English, German, Dutch or French to hour, day, week, month or year.
+pub fn period_word(raw: &str) -> Option<&'static str> {
+    let p = raw.trim().to_lowercase();
+    let words: Vec<&str> = p.split(|c: char| !c.is_alphanumeric() && c != '.').filter(|w| !w.is_empty()).collect();
+    PERIODS.iter().find(|(_, keys)| keys.iter().any(|k| words.iter().any(|w| w.trim_end_matches('.') == k.trim_end_matches('.') || (k.len() > 3 && w.starts_with(k))))).map(|(name, _)| *name)
 }
