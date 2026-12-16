@@ -30,8 +30,8 @@ pub struct State {
 /// can be wider. Only challenge pages carry the inline `_cf_chl_opt` setup, ordinary pages behind Cloudflare
 /// load the challenge platform script too, so that script alone means nothing.
 const PROBE: &str = r##"(() => {
-  const html = document.documentElement ? document.documentElement.innerHTML : "";
-  const head = html.slice(0, 300000);
+  // The whole page: a challenge page can be over 300 KB with its setup script near the end.
+  const head = document.documentElement ? document.documentElement.innerHTML : "";
   const q = (s) => document.querySelector(s);
   let checkbox = null;
   const input = q('input[name="cf-turnstile-response"], input[id^="cf-chl-widget"]');
