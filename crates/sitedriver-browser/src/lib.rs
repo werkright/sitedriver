@@ -9,6 +9,7 @@ mod detect;
 use anyhow::{Context, Result};
 use chromey::cdp::browser_protocol::input::{DispatchMouseEventParams, DispatchMouseEventType, MouseButton};
 use chromey::cdp::browser_protocol::page::CreateIsolatedWorldParams;
+use chromey::cdp::browser_protocol::target::CloseTargetParams;
 use chromey::cdp::js_protocol::runtime::EvaluateParams;
 use futures::StreamExt;
 use serde::Serialize;
@@ -251,7 +252,8 @@ impl Tab {
     }
 
     pub async fn close(self) {
-        let _ = self.page.close().await;
+        // Page.close runs the page's unload hooks and is ignored by some sites, Target.closeTarget removes the tab.
+        let _ = self.page.execute(CloseTargetParams::new(self.page.target_id().clone())).await;
     }
 }
 
