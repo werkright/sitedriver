@@ -29,3 +29,4 @@ scraper.workspace = true
 reqwest.workspace = true
 rquickjs.workspace = true
 tokio.workspace = true
+oxc.workspace = true

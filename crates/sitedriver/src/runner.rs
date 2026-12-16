@@ -2,7 +2,7 @@
 
 use crate::journal::Entry;
 use crate::runtime::{self, Browser, Host, Limits, Pacer, Records, Shared};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -65,7 +65,7 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
     };
     let flow = recorded.as_ref().map_or(flow, |r| r.flow.clone());
     let decl = manifest.flows.get(&flow).with_context(|| format!("flow {flow} is not declared in {}", site.display()))?;
-    let code = bundle(&dir.join(&decl.file))?;
+    let code = crate::ts::load(&dir.join(&decl.file))?;
 
     let args: Vec<(String, Value)> = if let Some(r) = &recorded {
         vec![("replay".into(), r.arg.clone())]
@@ -143,22 +143,6 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
     sink.flush()?;
     eprintln!("{} runs, {records} records, {gone} gone, {failed} failed, {:.1}s", args.len(), started.elapsed().as_secs_f32());
     Ok(Summary { runs: args.len(), records, gone, failed })
-}
-
-/// Development convenience: bundle a TypeScript flow to CommonJS with bun. Published specs arrive already bundled.
-fn bundle(file: &Path) -> Result<String> {
-    if file.extension().is_some_and(|e| e == "js" || e == "cjs") {
-        return Ok(std::fs::read_to_string(file)?);
-    }
-    let out = std::process::Command::new("bun")
-        .args(["build", "--format", "cjs", "--target", "browser"])
-        .arg(file)
-        .output()
-        .context("bun is needed to bundle TypeScript flows during development")?;
-    if !out.status.success() {
-        bail!("bundling {} failed: {}", file.display(), String::from_utf8_lossy(&out.stderr));
-    }
-    Ok(String::from_utf8(out.stdout)?)
 }
 
 fn sanitize(s: &str) -> String {

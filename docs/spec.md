@@ -73,7 +73,7 @@ A manifest without flows is allowed (a site you only keep notes on), `check` war
 
 ## Flows
 
-A flow is an exported async function. The engine calls it with `ctx` and the tenant or the inputs. There is no `fetch`, no timer, no `Date` and no `Math.random` in the sandbox. During development `sitedriver run` bundles TypeScript with bun, published flows ship as plain JS.
+A flow is an exported async function. The engine calls it with `ctx` and the tenant or the inputs. There is no `fetch`, no timer, no `Date` and no `Math.random` in the sandbox. sitedriver strips the types with oxc and turns top level `export`s into CommonJS, so a flow is one file without imports.
 
 ```ts
 export async function collect(ctx: Ctx, tenant: Tenant) {

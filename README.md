@@ -25,7 +25,7 @@ sitedriver run examples/greenhouse/site.yml --replay journals/gitlab.journal.jso
 sitedriver run sites/x/site.yml --known jobs.ndjson        # repeat run, ctx.known skips stored items
 ```
 
-During development `run` bundles TypeScript flows with [bun](https://bun.sh).
+Flows are TypeScript, sitedriver strips the types itself (oxc), no JS toolchain needed. `sitedriver js <file>` prints what the sandbox runs.
 
 ## What works
 

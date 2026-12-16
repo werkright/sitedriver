@@ -15,6 +15,8 @@ struct Cli {
 enum Cmd {
     /// Print the JSON Schema of the site manifest.
     Schema,
+    /// Print a flow file as the JavaScript the sandbox runs (types stripped, exports as CommonJS).
+    Js { file: PathBuf },
     /// Validate site manifests (site.yml) and their flow files, exits non zero on any error.
     Check { files: Vec<PathBuf> },
     /// Run a flow live, once per tenant when the manifest has tenants, or replay a recorded journal.
@@ -53,6 +55,7 @@ async fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Schema => println!("{}", serde_json::to_string_pretty(&sitedriver::schema())?),
         Cmd::Check { files } => check(files)?,
+        Cmd::Js { file } => print!("{}", sitedriver::ts::load(&file)?),
         Cmd::Run { site, flow, tenants, limit, input, known, out, journal, replay } => {
             let opts = RunOptions { site, flow, tenants, limit, input, known, out, journal, replay };
             let summary = runner::run(&opts, Rc::new(Tidy), browser()).await?;
