@@ -9,7 +9,7 @@ mod detect;
 use anyhow::{Context, Result};
 use chromey::cdp::browser_protocol::input::{DispatchMouseEventParams, DispatchMouseEventType, MouseButton};
 use chromey::cdp::browser_protocol::page::CreateIsolatedWorldParams;
-use chromey::cdp::browser_protocol::target::CloseTargetParams;
+use chromey::cdp::browser_protocol::target::{CloseTargetParams, CreateTargetParams};
 use chromey::cdp::js_protocol::runtime::EvaluateParams;
 use futures::StreamExt;
 use serde::Serialize;
@@ -190,7 +190,11 @@ impl Browser {
 
     /// One tab for a flow run. It stays open between calls, so cookies and a passed challenge carry over.
     pub async fn tab(&self) -> Result<Tab> {
-        Ok(Tab { page: self.inner.new_page("about:blank").await? })
+        // A window of its own, not a tab: Chrome hardly renders a background tab, so Turnstile and lazy pages stall
+        // when two runs share one window.
+        let mut target = CreateTargetParams::new("about:blank");
+        target.new_window = Some(true);
+        Ok(Tab { page: self.inner.new_page(target).await? })
     }
 
     /// Ends this connection and leaves the browser running, for browsers reached with `SITEDRIVER_CDP_URL`.
