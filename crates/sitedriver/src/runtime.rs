@@ -369,18 +369,26 @@ impl Host {
         if kind.is_empty() || !args["record"].is_object() {
             return envelope_err("TypeError", "ctx.emit(type, record) needs a type name and an object");
         }
-        match self.shared.records.normalize(&kind, args["record"].clone()) {
-            Ok(record) => self.records.borrow_mut().push((kind.clone(), record)),
-            Err(why) => eprintln!("{kind} record dropped: {why}"),
-        }
-        // In replay the recorded output is the expectation, so a parser change that alters a record fails too.
+        let stored = match self.shared.records.normalize(&kind, args["record"].clone()) {
+            Ok(record) => {
+                self.records.borrow_mut().push((kind.clone(), record.clone()));
+                record
+            }
+            Err(why) => {
+                eprintln!("{kind} record dropped: {why}");
+                Value::Null
+            }
+        };
+        // The journal holds the record as stored, after the app's rules, so replay fails on a changed result but
+        // not on a cleanup that only drops coercions the rules already do.
+        let entry = json!({ "type": kind, "record": stored });
         if self.journal.is_replay() {
-            return match self.journal.next("emit", &args) {
+            return match self.journal.next("emit", &entry) {
                 Ok(raw) => raw.to_string(),
                 Err(e) => envelope_err("ReplayMismatch", &e),
             };
         }
-        self.journal.push("emit", args, json!({ "ok": null }), 0);
+        self.journal.push("emit", entry, json!({ "ok": null }), 0);
         envelope_ok(Value::Null)
     }
 
