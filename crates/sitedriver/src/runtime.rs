@@ -30,6 +30,8 @@ const unwrap = (raw) => {
 };
 const call = async (name, args) => unwrap(await host[name](JSON.stringify(args === undefined ? null : args)));
 const callSync = (name, args) => unwrap(host[name](JSON.stringify(args === undefined ? null : args)));
+// Ids this run already emitted, kept or skipped, so a listing that shows a job twice yields it once.
+const seen = new Set();
 const ctx = harden({
   http: (req, rules) => call('http', { req: typeof req === 'string' ? { url: req } : req, rules: rules || {} }),
   goto: (url, opts) => call('goto', { url, timeout: opts && opts.timeout }),
@@ -43,8 +45,23 @@ const ctx = harden({
   iso: (s) => callSync('iso', s == null ? '' : String(s)),
   date: (v) => callSync('date', v === undefined ? null : v),
   pay: (min, max, currency, period) => callSync('pay', { min, max, currency, period }),
-  workplace: (remote, hybrid, onsite) => callSync('workplace', { remote, hybrid, onsite }),
+  workplace: (remote, hybrid, onsite) => (typeof remote === 'string' ? callSync('workplace_text', remote) : callSync('workplace', { remote, hybrid, onsite })),
+  month: (v) => callSync('month', v === undefined ? null : v),
   known: (id) => callSync('known', String(id)),
+  fresh: (id) => {
+    id = String(id);
+    if (seen.has(id)) return false;
+    seen.add(id);
+    if (callSync('known', id)) { callSync('emit', { type: 'keep', record: { external_id: id } }); return false; }
+    return true;
+  },
+  jsonld: (html, type) => {
+    const want = type || 'JobPosting';
+    const found = [];
+    const walk = (v) => { if (Array.isArray(v)) v.forEach(walk); else if (v && typeof v === 'object') { const t = v['@type']; if (t === want || (Array.isArray(t) && t.includes(want))) found.push(v); if (v['@graph']) walk(v['@graph']); } };
+    for (const s of callSync('select', { html: html == null ? '' : String(html), css: 'script[type="application/ld+json"]' })) { try { walk(JSON.parse(s.raw)); } catch (e) {} }
+    return found[0];
+  },
   keep: (id) => { callSync('emit', { type: 'keep', record: { external_id: String(id) } }); },
   select: (html, css) => { const r = callSync('select', { html: html == null ? '' : String(html), css }); if (!Array.isArray(r)) throw new TypeError(r.error); return r; },
   list: (x) => (x == null ? [] : Array.isArray(x) ? x : [x]),
@@ -489,6 +506,8 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
             }))?;
             raw.set("html", Function::new(ctx.clone(), pure(|v| json!(helpers::html(v.as_str().unwrap_or_default())))))?;
             raw.set("select", Function::new(ctx.clone(), pure(|v| helpers::select(v["html"].as_str().unwrap_or_default(), v["css"].as_str().unwrap_or_default()))))?;
+            raw.set("workplace_text", Function::new(ctx.clone(), pure(|v| json!(helpers::workplace_text(v.as_str().unwrap_or_default())))))?;
+            raw.set("month", Function::new(ctx.clone(), pure(|v| json!(helpers::month(&v)))))?;
             raw.set("iso", Function::new(ctx.clone(), pure(|v| json!(helpers::iso(v.as_str().unwrap_or_default())))))?;
             raw.set("date", Function::new(ctx.clone(), pure(|v| json!(helpers::date(&v)))))?;
             raw.set("pay", Function::new(ctx.clone(), pure(|v| helpers::pay(&v["min"], &v["max"], &v["currency"], &v["period"]))))?;

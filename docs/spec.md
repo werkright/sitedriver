@@ -113,7 +113,7 @@ Human and safety (planned)
 Records (done)
 
 - `emit(kind, record)` outputs a record. The embedding app's `Records` rules shape it per kind (the CLI's default trims strings and drops empty values), a rejected record is dropped with its reason in the log.
-- `known(id)` is true when the app already stores a record with that id for this scope, `keep(id)` marks it still open without fetching it again. Flows that need a detail request per item call `known` first, so repeat runs only pay for new items. The answers are journaled.
+- `fresh(id)` is the usual way: false when this run already saw the id, or when the app already stores it (then it is kept open without fetching anything), true for a new item. `if (!ctx.fresh(id)) continue;` before a detail request means repeat runs only pay for new items and a listing that shows an item twice yields it once. `known(id)` and `keep(id)` are the two halves for flows that need them apart. The answers are journaled.
 - `gone(message)` ends the run as gone, like a `gone` status rule.
 
 Clock and randomness (done)
@@ -124,10 +124,12 @@ Pure helpers (done)
 
 - `html(s)` block tags to line breaks, list items to bullets, every named and numeric entity decoded, whitespace tidied.
 - `select(html, css)` every match of a CSS selector as `{ text, raw, html, attrs }` (`text` whitespace collapsed, `raw` as is).
-- `date(v)` rfc3339, rfc2822, epoch seconds or milliseconds, or a leading `yyyy-mm-dd`, to rfc3339 UTC.
-- `iso(country)` ISO 3166 alpha 2 from a code, an English name, common German and Dutch names and short forms.
+- `date(v)` rfc3339, rfc2822, epoch seconds or milliseconds, a leading `yyyy-mm-dd` or a German `dd.mm.yyyy`, to rfc3339 UTC.
+- `month(v)` a start like `01.03.2027`, `03/2027`, `März 2027` or `Mar 2027` to `yyyy-mm`.
+- `jsonld(html, type = "JobPosting")` the first JSON-LD object of that type, `@graph` and arrays searched, broken blocks skipped.
+- `iso(country)` ISO 3166 alpha 2 from a code, an English name, common German and Dutch names and short forms. For a place like `Munich, Bavaria, Germany` it reads the last part.
 - `pay(min, max, currency, period)` to `{ min, max, currency, period }`, currency from ISO codes, symbols or names, period from words in English, German, Dutch and French.
-- `workplace(remote, hybrid, onsite)` and `list(x)` (always an array).
+- `workplace(remote, hybrid, onsite)` from flags, or `workplace(text)` from what a source writes (`60 % remote`, `Remote (30 %)`, `50% vor Ort`, `Hybrid`, `Fully remote`), and `list(x)` (always an array).
 - Planned: `jq(value, expr)`, `xpath(xml, expr)`.
 
 ## Journal and testing

@@ -28,7 +28,9 @@ pub fn html(input: &str) -> String {
     BLANK.replace_all(&tidy, "\n\n").trim().to_string()
 }
 
-/// Rfc3339, rfc2822, epoch seconds or milliseconds, or a leading yyyy-mm-dd, to rfc3339 in UTC.
+static DOTTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})\b").unwrap());
+
+/// Rfc3339, rfc2822, epoch seconds or milliseconds, a leading yyyy-mm-dd or a German dd.mm.yyyy, to rfc3339 in UTC.
 pub fn date(v: &Value) -> Option<String> {
     let parsed: Option<DateTime<Utc>> = match v {
         Value::Number(n) => {
@@ -39,7 +41,11 @@ pub fn date(v: &Value) -> Option<String> {
             .or_else(|_| DateTime::parse_from_rfc2822(x))
             .map(|d| d.with_timezone(&Utc))
             .ok()
-            .or_else(|| chrono::NaiveDate::parse_from_str(x.get(..10)?, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0).map(|d| d.and_utc())),
+            .or_else(|| chrono::NaiveDate::parse_from_str(x.get(..10)?, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0).map(|d| d.and_utc()))
+            .or_else(|| {
+                let c = DOTTED.captures(x.trim())?;
+                chrono::NaiveDate::from_ymd_opt(c[3].parse().ok()?, c[2].parse().ok()?, c[1].parse().ok()?)?.and_hms_opt(0, 0, 0).map(|d| d.and_utc())
+            }),
         _ => None,
     };
     parsed.map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
@@ -76,6 +82,10 @@ const ALIASES: &[(&str, &str)] = &[
 
 /// Country name (English, German, Dutch), alpha 2 or alpha 3 code to ISO 3166 alpha 2.
 pub fn iso(country: &str) -> Option<String> {
+    // A place like "Munich, Bavaria, Germany" names its country last.
+    if let Some((_, last)) = country.rsplit_once(',') {
+        return iso(last).or_else(|| iso(country.replace(',', " ").trim()));
+    }
     let v = country.trim().to_lowercase();
     if let Some(code) = COUNTRIES.get(&v) {
         return Some((*code).to_string());
@@ -161,4 +171,69 @@ pub fn period_word(raw: &str) -> Option<&'static str> {
     let p = raw.trim().to_lowercase();
     let words: Vec<&str> = p.split(|c: char| !c.is_alphanumeric() && c != '.').filter(|w| !w.is_empty()).collect();
     PERIODS.iter().find(|(_, keys)| keys.iter().any(|k| words.iter().any(|w| w.trim_end_matches('.') == k.trim_end_matches('.') || (k.len() > 3 && w.starts_with(k))))).map(|(name, _)| *name)
+}
+
+static MONTH_YEAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d{1,2})[./](\d{4})\b").unwrap());
+static NAMED_MONTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b([a-zäöü]{3,9})\.?\s+(\d{4})\b").unwrap());
+const MONTHS: &[&[&str]] = &[
+    &["jan", "januar", "january", "jän", "jänner"],
+    &["feb", "februar", "february"],
+    &["mar", "mär", "märz", "maerz", "march"],
+    &["apr", "april"],
+    &["mai", "may"],
+    &["jun", "juni", "june"],
+    &["jul", "juli", "july"],
+    &["aug", "august"],
+    &["sep", "sept", "september"],
+    &["okt", "oct", "oktober", "october"],
+    &["nov", "november"],
+    &["dez", "dec", "dezember", "december"],
+];
+
+/// A start like `01.03.2027`, `2027-03-01`, `03/2027`, `März 2027` or `Mar 2027` to `yyyy-mm`.
+pub fn month(v: &Value) -> Option<String> {
+    if let Some(d) = date(v) {
+        return Some(d[..7].to_string());
+    }
+    let text = v.as_str()?;
+    if let Some(c) = MONTH_YEAR.captures(text) {
+        let m: u32 = c[1].parse().ok()?;
+        return (1..=12).contains(&m).then(|| format!("{}-{m:02}", &c[2]));
+    }
+    let c = NAMED_MONTH.captures(text)?;
+    let word = c[1].to_lowercase();
+    let m = MONTHS.iter().position(|names| names.contains(&word.as_str()))? + 1;
+    Some(format!("{}-{m:02}", &c[2]))
+}
+
+static SHARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(\d{1,3})\s*%\s*(remote|home|vor ort|on.?site|präsenz)|(remote|vor ort|on.?site)\s*\(?\s*(\d{1,3})\s*%").unwrap());
+
+/// A workplace from text a source writes: "60 % remote", "Remote (30 %)", "50% vor Ort", "Hybrid", "Fully remote".
+pub fn workplace_text(text: &str) -> Option<String> {
+    let t = text.to_lowercase();
+    if let Some(c) = SHARE.captures(&t) {
+        let (pct, kind) = match (c.get(1), c.get(2), c.get(3), c.get(4)) {
+            (Some(p), Some(k), _, _) => (p.as_str(), k.as_str()),
+            (_, _, Some(k), Some(p)) => (p.as_str(), k.as_str()),
+            _ => return None,
+        };
+        let pct: u32 = pct.parse().ok()?;
+        let remote = if kind == "remote" || kind == "home" { pct } else { 100u32.saturating_sub(pct) };
+        return Some(match remote {
+            0 => "onsite",
+            100.. => "remote",
+            _ => "hybrid",
+        }
+        .into());
+    }
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    if has(&["hybrid"]) {
+        Some("hybrid".into())
+    } else if has(&["remote", "home office", "homeoffice", "mobiles arbeiten"]) {
+        Some("remote".into())
+    } else if has(&["vor ort", "onsite", "on-site", "on site", "präsenz", "in office", "im büro"]) {
+        Some("onsite".into())
+    } else {
+        None
+    }
 }
