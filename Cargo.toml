@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sitedriver"]
+members = ["crates/sitedriver", "crates/sitedriver-browser"]
 
 [workspace.package]
 edition = "2024"
@@ -9,6 +9,9 @@ repository = "https://github.com/werkright/sitedriver"
 
 [workspace.dependencies]
 anyhow = "1"
+chromey = "3"
+futures = "0.3"
+sitedriver-browser = { path = "crates/sitedriver-browser", version = "0.1" }
 clap = { version = "4", features = ["derive"] }
 indexmap = { version = "2", features = ["serde"] }
 schemars = { version = "1", features = ["indexmap2"] }

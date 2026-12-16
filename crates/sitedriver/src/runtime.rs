@@ -32,6 +32,8 @@ const call = async (name, args) => unwrap(await host[name](JSON.stringify(args =
 const callSync = (name, args) => unwrap(host[name](JSON.stringify(args === undefined ? null : args)));
 const ctx = harden({
   http: (req, rules) => call('http', { req: typeof req === 'string' ? { url: req } : req, rules: rules || {} }),
+  goto: (url, opts) => call('goto', { url, timeout: opts && opts.timeout }),
+  page_fetch: (req, rules) => call('page_fetch', { req: typeof req === 'string' ? { url: req } : req, rules: rules || {} }),
   emit: (type, record) => { callSync('emit', { type, record }); },
   log: (...parts) => { callSync('log', parts.map(String).join(' ')); },
   now: () => call('now'),
@@ -120,39 +122,66 @@ impl Pacer {
     }
 }
 
+/// What every run of one manifest shares: the http client, the request pacing and the browser tab.
+pub struct Shared {
+    pub client: reqwest::Client,
+    pub pacer: Rc<Pacer>,
+    pub base_url: Option<String>,
+    /// Started on the first browser call of any run and kept for the rest.
+    tab: RefCell<Option<Rc<(sitedriver_browser::Browser, sitedriver_browser::Tab)>>>,
+}
+
+impl Shared {
+    pub fn new(client: reqwest::Client, pacer: Rc<Pacer>, base_url: Option<String>) -> Rc<Self> {
+        Rc::new(Self { client, pacer, base_url, tab: RefCell::default() })
+    }
+
+    async fn tab(&self) -> anyhow::Result<Rc<(sitedriver_browser::Browser, sitedriver_browser::Tab)>> {
+        if let Some(t) = self.tab.borrow().clone() {
+            return Ok(t);
+        }
+        let browser = sitedriver_browser::Browser::launch(&sitedriver_browser::Config::default()).await?;
+        let tab = browser.tab().await?;
+        let t = Rc::new((browser, tab));
+        *self.tab.borrow_mut() = Some(t.clone());
+        Ok(t)
+    }
+
+    fn resolve(&self, url: &str) -> String {
+        match (&self.base_url, url.starts_with('/')) {
+            (Some(base), true) => format!("{}{}", base.trim_end_matches('/'), url),
+            _ => url.to_string(),
+        }
+    }
+}
+
 pub struct Host {
-    client: reqwest::Client,
-    pacer: Rc<Pacer>,
+    shared: Rc<Shared>,
     /// External ids the caller already stores for this scope, so flows skip their detail requests.
     known: HashSet<String>,
-    base_url: Option<String>,
     journal: Journal,
     records: RefCell<Vec<(String, Value)>>,
 }
 
 impl Host {
-    pub fn new(client: reqwest::Client, pacer: Rc<Pacer>, base_url: Option<String>, known: HashSet<String>, replay: Option<Vec<Entry>>) -> Rc<Self> {
+    pub fn new(shared: Rc<Shared>, known: HashSet<String>, replay: Option<Vec<Entry>>) -> Rc<Self> {
         let journal = replay.map_or_else(Journal::default, Journal::replaying);
-        Rc::new(Self { client, pacer, known, base_url, journal, records: RefCell::default() })
+        Rc::new(Self { shared, known, journal, records: RefCell::default() })
     }
 
-    async fn http(&self, args: String) -> String {
-        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
-        let (req, rules) = match (serde_json::from_value::<Request>(args["req"].clone()), serde_json::from_value::<Rules>(args["rules"].clone())) {
-            (Ok(req), Ok(rules)) => (req, rules),
-            (Err(e), _) | (_, Err(e)) => return envelope_err("TypeError", &format!("ctx.http: {e}")),
-        };
-        let raw = if self.journal.is_replay() {
-            match self.journal.next("http", &args) {
-                Ok(raw) => raw,
-                Err(e) => return envelope_err("ReplayMismatch", &e),
-            }
-        } else {
-            let started = Instant::now();
-            let raw = self.send(&req, &rules).await;
-            self.journal.push("http", args, raw.clone(), started.elapsed().as_millis() as u64);
-            raw
-        };
+    /// Answers a host call from the journal in replay, else runs it live and records it.
+    async fn recorded(&self, call: &str, args: &Value, live: impl Future<Output = Value>) -> Result<Value, String> {
+        if self.journal.is_replay() {
+            return self.journal.next(call, args).map_err(|e| envelope_err("ReplayMismatch", &e));
+        }
+        let started = Instant::now();
+        let raw = live.await;
+        self.journal.push(call, args.clone(), raw.clone(), started.elapsed().as_millis() as u64);
+        Ok(raw)
+    }
+
+    /// Status rules and decoding shared by `http` and `page_fetch`.
+    fn finish(raw: Value, req: &Request, rules: &Rules) -> String {
         if raw.get("error").is_some() {
             return raw.to_string();
         }
@@ -166,21 +195,93 @@ impl Host {
         decorate(raw["ok"].clone(), req.decode).to_string()
     }
 
+    fn parse_request(args: &Value, call: &str) -> Result<(Request, Rules), String> {
+        match (serde_json::from_value::<Request>(args["req"].clone()), serde_json::from_value::<Rules>(args["rules"].clone())) {
+            (Ok(req), Ok(rules)) => Ok((req, rules)),
+            (Err(e), _) | (_, Err(e)) => Err(envelope_err("TypeError", &format!("ctx.{call}: {e}"))),
+        }
+    }
+
+    /// Opens a page in the real browser, passing interstitials, and returns its html.
+    async fn goto(&self, args: String) -> String {
+        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+        let url = self.shared.resolve(args["url"].as_str().unwrap_or_default());
+        let secs = args["timeout"].as_u64().unwrap_or(60);
+        let raw = match self.recorded("goto", &args, async {
+            self.shared.pacer.turn().await;
+            match self.shared.tab().await {
+                Ok(t) => match t.1.goto(&url, Duration::from_secs(secs)).await {
+                    Ok(v) => json!({ "ok": v }),
+                    Err(e) => json!({ "error": format!("{url}: {e}"), "kind": "BrowserError" }),
+                },
+                Err(e) => json!({ "error": format!("browser: {e:#}"), "kind": "BrowserError" }),
+            }
+        }).await {
+            Ok(raw) => raw,
+            Err(e) => return e,
+        };
+        let (kind, detail) = match raw["ok"]["gate"]["kind"].as_str() {
+            Some("failed") => ("Blocked", "the challenge was not passed".to_string()),
+            Some("walled") => ("Blocked", format!("{} wall", raw["ok"]["gate"]["wall"].as_str().unwrap_or("unknown"))),
+            Some("unreachable") => ("NetworkError", raw["ok"]["gate"]["code"].as_str().unwrap_or_default().to_string()),
+            _ => return raw.to_string(),
+        };
+        envelope_err(kind, &format!("{url}: {detail}"))
+    }
+
+    /// `fetch` inside the browser tab's current origin, with its cookies. Needs a `goto` on that site first.
+    async fn page_fetch(&self, args: String) -> String {
+        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+        let (req, rules) = match Self::parse_request(&args, "page_fetch") {
+            Ok(x) => x,
+            Err(e) => return e,
+        };
+        let url = self.shared.resolve(&req.url);
+        let body = req.json.as_ref().map(Value::to_string).or_else(|| req.body.clone());
+        let mut headers = json!(req.headers);
+        if req.json.is_some() {
+            headers["content-type"] = json!("application/json");
+        }
+        let raw = match self.recorded("page_fetch", &args, async {
+            self.shared.pacer.turn().await;
+            match self.shared.tab().await {
+                Ok(t) => {
+                    let r = t.1.fetch(&req.method.to_uppercase(), &url, &headers, body.as_deref()).await;
+                    if r["status"].is_u64() { json!({ "ok": r }) } else { json!({ "error": format!("{url}: fetch in page failed"), "kind": "NetworkError" }) }
+                }
+                Err(e) => json!({ "error": format!("browser: {e:#}"), "kind": "BrowserError" }),
+            }
+        }).await {
+            Ok(raw) => raw,
+            Err(e) => return e,
+        };
+        Self::finish(raw, &req, &rules)
+    }
+
+    async fn http(&self, args: String) -> String {
+        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+        let (req, rules) = match Self::parse_request(&args, "http") {
+            Ok(x) => x,
+            Err(e) => return e,
+        };
+        match self.recorded("http", &args, self.send(&req, &rules)).await {
+            Ok(raw) => Self::finish(raw, &req, &rules),
+            Err(e) => e,
+        }
+    }
+
     /// Sends a request, retrying network errors and the rule's retry and rate limit statuses with backoff.
     async fn send(&self, req: &Request, rules: &Rules) -> Value {
-        let url = match (&self.base_url, req.url.starts_with('/')) {
-            (Some(base), true) => format!("{}{}", base.trim_end_matches('/'), req.url),
-            _ => req.url.clone(),
-        };
+        let url = self.shared.resolve(&req.url);
         let mut last = Value::Null;
         let mut wait = Duration::ZERO;
         for attempt in 0..4u32 {
             if attempt > 0 {
                 tokio::time::sleep(wait).await;
             }
-            self.pacer.turn().await;
+            self.shared.pacer.turn().await;
             let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes()).unwrap_or(reqwest::Method::GET);
-            let mut b = self.client.request(method, &url).query(&req.query.iter().collect::<Vec<_>>());
+            let mut b = self.shared.client.request(method, &url).query(&req.query.iter().collect::<Vec<_>>());
             for (k, v) in &req.headers {
                 b = b.header(k, v);
             }
@@ -315,6 +416,10 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
             let raw = Object::new(ctx.clone())?;
             let hh = h.clone();
             raw.set("http", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.http(args).await } }))?)?;
+            let hh = h.clone();
+            raw.set("goto", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.goto(args).await } }))?)?;
+            let hh = h.clone();
+            raw.set("page_fetch", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.page_fetch(args).await } }))?)?;
             let hh = h.clone();
             raw.set("emit", Function::new(ctx.clone(), move |args: String| hh.emit(args))?)?;
             raw.set("log", Function::new(ctx.clone(), |args: String| { eprintln!("flow: {}", serde_json::from_str::<String>(&args).unwrap_or(args)); envelope_ok(Value::Null) })?)?;

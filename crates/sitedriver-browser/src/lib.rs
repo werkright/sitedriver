@@ -1,0 +1,257 @@
+//! Real Chrome for the pages plain HTTP cannot read, with a general challenge pass.
+//!
+//! Two rules make Cloudflare let us through, found by diffing CDP traffic against rebrowser-puppeteer:
+//! nothing is ever read in the page's main world (Cloudflare watches its own objects and the token field there),
+//! and clicks are three raw mouse events with `buttons` set, the way a real mouse reports them.
+
+mod detect;
+
+use anyhow::{Context, Result};
+use chromey::cdp::browser_protocol::input::{DispatchMouseEventParams, DispatchMouseEventType, MouseButton};
+use chromey::cdp::browser_protocol::page::CreateIsolatedWorldParams;
+use chromey::cdp::js_protocol::runtime::EvaluateParams;
+use futures::StreamExt;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+pub use detect::Wall;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub chrome: PathBuf,
+    /// Persistent profile. It keeps `cf_clearance`, which is bound to exit IP and user agent, so use one per egress.
+    pub profile_dir: PathBuf,
+    pub proxy: Option<String>,
+    /// X display for the window (`SITEDRIVER_DISPLAY`, else the virtual screen :99). Cloudflare fails every headless run.
+    pub display: String,
+    pub lang: String,
+    pub window: (u32, u32),
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            chrome: "/usr/bin/google-chrome-stable".into(),
+            profile_dir: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".cache/sitedriver/browser-profile"),
+            proxy: None,
+            display: std::env::var("SITEDRIVER_DISPLAY").unwrap_or_else(|_| ":99".into()),
+            lang: "de-DE".into(),
+            window: (1366, 900),
+        }
+    }
+}
+
+/// What happened on the way to the page.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Gate {
+    /// No challenge showed up.
+    Open,
+    /// An interstitial was passed, by clicking the Turnstile checkbox or by waiting out a proof of work.
+    Passed { clicks: u32, secs: u64 },
+    /// The interstitial was still there at the deadline.
+    Failed { clicks: u32 },
+    /// A wall we do not solve (image captchas and other vendors).
+    Walled { wall: Wall },
+    /// Chrome showed its own network error page. `ERR_HTTP2_PROTOCOL_ERROR` or a reset right after a fresh
+    /// exit IP usually means Akamai dropped that IP, any other code is a plain network problem.
+    Unreachable { code: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Visit {
+    pub url: String,
+    pub title: String,
+    pub html: String,
+    pub gate: Gate,
+    pub secs: u64,
+}
+
+pub struct Browser {
+    inner: chromey::Browser,
+    handler: tokio::task::JoinHandle<()>,
+}
+
+/// Flags of a normal Chrome. chromey's defaults add `--enable-automation`, `--disable-ipc-flooding-protection` and
+/// `--disable-popup-blocking`, which pages can notice, so they are replaced wholesale.
+const ARGS: &[&str] = &[
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--disable-blink-features=AutomationControlled",
+    "--disable-dev-shm-usage",
+    "--disable-breakpad",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+];
+
+impl Browser {
+    pub async fn launch(cfg: &Config) -> Result<Self> {
+        for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+            let _ = std::fs::remove_file(cfg.profile_dir.join(lock));
+        }
+        let mut b = chromey::BrowserConfig::builder()
+            .chrome_executable(&cfg.chrome)
+            .user_data_dir(&cfg.profile_dir)
+            .disable_default_args()
+            .args(ARGS.iter().copied())
+            .arg(format!("--lang={}", cfg.lang))
+            .headless_mode(chromey::browser::HeadlessMode::False)
+            .window_size(cfg.window.0, cfg.window.1)
+            .viewport(None)
+            .env("DISPLAY", cfg.display.clone());
+        if let Some(p) = &cfg.proxy {
+            b = b.arg(format!("--proxy-server={p}"));
+        }
+        let (inner, mut handler) = chromey::Browser::launch(b.build().map_err(anyhow::Error::msg)?).await.context("launch chrome")?;
+        let handler = tokio::spawn(async move {
+            while let Some(ev) = handler.next().await {
+                if ev.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { inner, handler })
+    }
+
+    /// One tab for a flow run. It stays open between calls, so cookies and a passed challenge carry over.
+    pub async fn tab(&self) -> Result<Tab> {
+        Ok(Tab { page: self.inner.new_page("about:blank").await? })
+    }
+
+    pub async fn close(self) -> Result<()> {
+        self.inner.close().await?;
+        let _ = self.handler.await;
+        Ok(())
+    }
+}
+
+pub struct Tab {
+    page: chromey::Page,
+}
+
+impl Tab {
+    /// Navigates to `url`, gets past an interstitial if one shows up, and reads the page. One retry when Chrome
+    /// could not reach the site at all, a proxy exit hiccups now and then.
+    pub async fn goto(&self, url: &str, deadline: Duration) -> Result<Visit> {
+        let first = self.goto_once(url, deadline).await;
+        if !matches!(first.gate, Gate::Unreachable { .. }) {
+            return Ok(first);
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        Ok(self.goto_once(url, deadline).await)
+    }
+
+    async fn goto_once(&self, url: &str, deadline: Duration) -> Visit {
+        let started = Instant::now();
+        let _ = tokio::time::timeout(deadline, self.page.goto(url)).await;
+        let gate = pass(&self.page, deadline.saturating_sub(started.elapsed())).await;
+        // A passed challenge reloads into the real page, give it a moment to render.
+        if matches!(gate, Gate::Passed { .. }) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let read = iso_eval(&self.page, "({ title: document.title, html: document.documentElement ? document.documentElement.outerHTML : '' })").await;
+        Visit {
+            url: self.page.url().await.ok().flatten().unwrap_or_else(|| url.to_string()),
+            title: read["title"].as_str().unwrap_or_default().to_string(),
+            html: read["html"].as_str().unwrap_or_default().to_string(),
+            gate,
+            secs: started.elapsed().as_secs(),
+        }
+    }
+
+    /// `fetch` from inside the current page's origin with its cookies, for the JSON a site's own frontend reads.
+    /// Runs in an isolated world like every other read.
+    pub async fn fetch(&self, method: &str, url: &str, headers: &serde_json::Value, body: Option<&str>) -> serde_json::Value {
+        let init = serde_json::json!({ "method": method, "headers": headers, "body": body, "credentials": "include" });
+        let expression = format!(
+            "fetch({}, {}).then(async (r) => ({{ status: r.status, headers: Object.fromEntries(r.headers.entries()), text: await r.text() }}))",
+            serde_json::Value::String(url.to_string()),
+            init
+        );
+        iso_eval_async(&self.page, &expression).await
+    }
+
+    pub async fn close(self) {
+        let _ = self.page.close().await;
+    }
+}
+
+/// Like `iso_eval`, but awaits the promise the expression returns.
+pub async fn iso_eval_async(page: &chromey::Page, expression: &str) -> serde_json::Value {
+    eval_in_world(page, expression, true).await
+}
+
+/// The only way this crate reads a page. A fresh isolated world shares the DOM but none of the page's JavaScript,
+/// so page scripts cannot observe or hook the read.
+pub async fn iso_eval(page: &chromey::Page, expression: &str) -> serde_json::Value {
+    eval_in_world(page, expression, false).await
+}
+
+async fn eval_in_world(page: &chromey::Page, expression: &str, await_promise: bool) -> serde_json::Value {
+    let Ok(Some(frame)) = page.mainframe().await else { return serde_json::Value::Null };
+    let Ok(world) = CreateIsolatedWorldParams::builder().frame_id(frame).world_name("w").grant_univeral_access(true).build() else {
+        return serde_json::Value::Null;
+    };
+    let Ok(created) = page.execute(world).await else { return serde_json::Value::Null };
+    let Ok(eval) = EvaluateParams::builder().expression(expression).context_id(created.execution_context_id).return_by_value(true).await_promise(await_promise).build() else {
+        return serde_json::Value::Null;
+    };
+    match page.execute(eval).await {
+        Ok(r) => r.result.result.value.clone().unwrap_or(serde_json::Value::Null),
+        Err(_) => serde_json::Value::Null,
+    }
+}
+
+/// A left click as a real mouse reports it: move, press with `buttons: 1`, release with `buttons: 0`.
+pub async fn click(page: &chromey::Page, x: f64, y: f64) {
+    let ev = |t: DispatchMouseEventType, button: MouseButton, buttons: i64| {
+        DispatchMouseEventParams::builder().r#type(t).x(x).y(y).button(button).buttons(buttons).click_count(1).modifiers(0).build()
+    };
+    for (t, button, buttons, pause) in [
+        (DispatchMouseEventType::MouseMoved, MouseButton::None, 0, 80),
+        (DispatchMouseEventType::MousePressed, MouseButton::Left, 1, 90),
+        (DispatchMouseEventType::MouseReleased, MouseButton::Left, 0, 0),
+    ] {
+        if let Ok(e) = ev(t, button, buttons) {
+            let _ = page.execute(e).await;
+        }
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+    }
+}
+
+/// Waits on the challenge instead of reloading it (a reload starts a new one), clicking the Turnstile checkbox
+/// whenever it is shown.
+async fn pass(page: &chromey::Page, deadline: Duration) -> Gate {
+    let started = Instant::now();
+    let mut clicks = 0;
+    let mut last_click: Option<Instant> = None;
+    let mut saw_challenge = false;
+    while started.elapsed() < deadline {
+        let state = detect::read(page).await;
+        if let Some(code) = state.net_error {
+            return Gate::Unreachable { code };
+        }
+        if let Some(wall) = state.wall {
+            return Gate::Walled { wall };
+        }
+        if !state.challenge {
+            if state.ready {
+                return if saw_challenge { Gate::Passed { clicks, secs: started.elapsed().as_secs() } } else { Gate::Open };
+            }
+        } else {
+            saw_challenge = true;
+            if let Some((x, y)) = state.checkbox
+                && last_click.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    click(page, x, y).await;
+                    clicks += 1;
+                    last_click = Some(Instant::now());
+                }
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
+    if saw_challenge { Gate::Failed { clicks } } else { Gate::Open }
+}

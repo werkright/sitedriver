@@ -3,7 +3,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sitedriver::journal::Entry;
-use sitedriver::runtime::{self, Host, Limits, Pacer};
+use sitedriver::runtime::{self, Host, Limits, Pacer, Shared};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -134,7 +134,6 @@ async fn run(
     };
 
     let client = reqwest::Client::builder().user_agent(USER_AGENT).timeout(std::time::Duration::from_secs(30)).gzip(true).build()?;
-    let base = manifest.urls.get("home").cloned();
     let mut known_ids: HashMap<String, HashSet<String>> = HashMap::new();
     if let Some(p) = &known {
         for line in std::fs::read_to_string(p).with_context(|| p.display().to_string())?.lines() {
@@ -148,7 +147,7 @@ async fn run(
     if let Some(secs) = manifest.limits.as_ref().and_then(|l| l.run_seconds) {
         limits.time = std::time::Duration::from_secs(secs.into());
     }
-    let pacer = Pacer::new(manifest.limits.as_ref().and_then(|l| l.requests_per_minute));
+    let shared = Shared::new(client, Pacer::new(manifest.limits.as_ref().and_then(|l| l.requests_per_minute)), manifest.urls.get("home").cloned());
     let mut sink: Box<dyn Write> = match &out {
         Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p)?)),
         None => Box::new(std::io::stdout().lock()),
@@ -159,7 +158,7 @@ async fn run(
     let started = Instant::now();
     let (mut records, mut gone, mut failed) = (0usize, 0usize, 0usize);
     for (scope, arg) in &args {
-        let host = Host::new(client.clone(), pacer.clone(), base.clone(), known_ids.remove(scope).unwrap_or_default(), recorded.as_ref().map(|r| r.entries.clone()));
+        let host = Host::new(shared.clone(), known_ids.remove(scope).unwrap_or_default(), recorded.as_ref().map(|r| r.entries.clone()));
         let outcome = runtime::run(&code, &flow, arg, host, &limits).await?;
         for (kind, record) in &outcome.records {
             writeln!(sink, "{}", json!({ "scope": scope, "type": kind, "record": record }))?;

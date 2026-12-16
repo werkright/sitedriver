@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+sitedriver-browser.workspace = true
 clap.workspace = true
 indexmap.workspace = true
 schemars.workspace = true
