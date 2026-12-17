@@ -23,7 +23,6 @@ chrono.workspace = true
 fastrand.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
-html-escape.workspace = true
 keshvar.workspace = true
 scraper.workspace = true
 reqwest.workspace = true

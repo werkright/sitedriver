@@ -99,8 +99,7 @@ fn exports(src: &str, name: &str) -> bool {
 }
 
 fn is_month(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 7 && b[4] == b'-' && b.iter().enumerate().all(|(i, c)| i == 4 || c.is_ascii_digit())
+    s.len() == 7 && chrono::NaiveDate::parse_from_str(&format!("{s}-01"), "%Y-%m-%d").is_ok()
 }
 
 fn error(path: &str, message: String) -> Problem {

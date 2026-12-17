@@ -5,10 +5,6 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-pub fn decode(x: &str) -> String {
-    html_escape::decode_html_entities(x).into_owned()
-}
-
 /// Html to text that keeps paragraphs and lists, for rendering with pre-line.
 pub fn html(input: &str) -> String {
     let once = text(input);
@@ -151,6 +147,13 @@ pub fn pay(min: &Value, max: &Value, currency: &Value, period: &Value) -> Value 
     json!({ "min": lo, "max": hi, "currency": currency, "period": period })
 }
 
+/// The JSON value a page script assigns after `marker` (`window.__STATE__=`), read up to where that value ends.
+pub fn script_json(html: &str, marker: &str) -> Value {
+    let Some((_, rest)) = html.split_once(marker) else { return Value::Null };
+    let Some(start) = rest.find(['{', '[']) else { return Value::Null };
+    serde_json::Deserializer::from_str(&rest[start..]).into_iter::<Value>().next().and_then(Result::ok).unwrap_or(Value::Null)
+}
+
 /// Elements of an html document or fragment matching a CSS selector, with their text, inner html and attributes.
 pub fn select(html: &str, css: &str) -> Value {
     let Ok(selector) = scraper::Selector::parse(css) else { return json!({ "error": format!("bad selector {css}") }) };
@@ -185,8 +188,7 @@ pub fn currency_code(raw: &str) -> Option<String> {
         "chf" | "fr." | "sfr" | "swiss franc" | "swiss francs" | "franken" => "CHF",
         "zł" | "zloty" => "PLN",
         "kr" | "sek" => "SEK",
-        other if other.len() == 3 && other.chars().all(|c| c.is_ascii_alphabetic()) => return Some(other.to_uppercase()),
-        _ => return None,
+        other => return keshvar::CurrencyCode::try_from(other).ok().map(|c| c.to_string()),
     };
     Some(code.into())
 }

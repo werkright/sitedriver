@@ -20,10 +20,9 @@ serde_json = "1"
 serde_yaml_ng = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 fastrand = "2"
-quick-xml = "0.42"
+quick-xml = { version = "0.42", features = ["escape-html"] }
 oxc = { version = "0.163", features = ["transformer", "codegen", "semantic"] }
 regex = "1"
-html-escape = "0.3"
 keshvar = { version = "0.7", features = ["translations"] }
 scraper = "0.29"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "gzip", "rustls", "query", "charset"] }

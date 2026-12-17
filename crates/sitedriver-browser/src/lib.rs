@@ -165,19 +165,14 @@ impl Browser {
         Ok(Self { inner, handler })
     }
 
-    /// Chrome answers DevTools only for an IP or localhost in the Host header and reports its own internal
-    /// address in `webSocketDebuggerUrl`, so the host is resolved to an IP and the socket address rewritten.
+    /// Chrome answers DevTools only for an IP or localhost in the Host header, so the host is resolved to an IP.
+    /// Its `webSocketDebuggerUrl` then names that same address, which chromey reads from `/json/version`.
     async fn connect(url: &str) -> Result<Self> {
         let parsed = reqwest::Url::parse(url).with_context(|| format!("SITEDRIVER_CDP_URL {url}"))?;
         let host = parsed.host_str().context("SITEDRIVER_CDP_URL needs a host")?;
         let port = parsed.port_or_known_default().unwrap_or(9222);
         let addr = tokio::net::lookup_host((host, port)).await?.next().with_context(|| format!("cannot resolve {host}"))?;
-        let version: serde_json::Value = reqwest::get(format!("http://{addr}/json/version")).await?.json().await?;
-        let ws = version["webSocketDebuggerUrl"].as_str().context("no webSocketDebuggerUrl from the browser")?;
-        let mut ws = reqwest::Url::parse(ws)?;
-        ws.set_ip_host(addr.ip()).map_err(|()| anyhow::anyhow!("bad browser address"))?;
-        ws.set_port(Some(addr.port())).map_err(|()| anyhow::anyhow!("bad browser port"))?;
-        let (inner, mut handler) = chromey::Browser::connect(ws.to_string()).await.context("connect to the browser")?;
+        let (inner, mut handler) = chromey::Browser::connect(format!("http://{addr}")).await.context("connect to the browser")?;
         let handler = tokio::spawn(async move {
             while let Some(ev) = handler.next().await {
                 if ev.is_err() {

@@ -65,22 +65,7 @@ const ctx = harden({
     }
     return found[0];
   },
-  script_json: (html, marker) => {
-    const text = html == null ? '' : String(html);
-    const at = text.indexOf(marker);
-    if (at < 0) return undefined;
-    let i = at + marker.length;
-    while (i < text.length && !'{['.includes(text[i])) i++;
-    let depth = 0, quote = '', escaped = false;
-    for (let j = i; j < text.length; j++) {
-      const c = text[j];
-      if (quote) { if (escaped) escaped = false; else if (c === '\\') escaped = true; else if (c === quote) quote = ''; continue; }
-      if (c === '"' || c === "'") quote = c;
-      else if (c === '{' || c === '[') depth++;
-      else if (c === '}' || c === ']') { depth--; if (depth === 0) { try { return JSON.parse(text.slice(i, j + 1)); } catch (e) { return undefined; } } }
-    }
-    return undefined;
-  },
+  script_json: (html, marker) => callSync('script_json', { html: html == null ? '' : String(html), marker }) ?? undefined,
   keep: (id) => { callSync('emit', { type: 'keep', record: { external_id: String(id) } }); },
   select: (html, css) => { const r = callSync('select', { html: html == null ? '' : String(html), css }); if (!Array.isArray(r)) throw new TypeError(r.error); return r; },
   list: (x) => (x == null ? [] : Array.isArray(x) ? x : [x]),
@@ -384,7 +369,11 @@ impl Host {
                     let text = res.text().await.unwrap_or_default();
                     let limited = (status == 429 && !rules.ignore.contains(&status)) || rules.rate_limited.contains(&status);
                     let backoff = if limited { 15 * u64::from(attempt + 1) } else { 1 << attempt };
-                    wait = Duration::from_secs(headers.get("retry-after").and_then(Value::as_str).and_then(|v| v.parse().ok()).unwrap_or(backoff).min(120));
+                    // Retry-After is seconds or an HTTP date.
+                    let after = headers.get("retry-after").and_then(Value::as_str).and_then(|v| {
+                        v.parse().ok().or_else(|| u64::try_from(chrono::DateTime::parse_from_rfc2822(v).ok()?.timestamp() - chrono::Utc::now().timestamp()).ok())
+                    });
+                    wait = Duration::from_secs(after.unwrap_or(backoff).min(120));
                     last = json!({ "ok": { "status": status, "headers": headers, "text": text } });
                     if !(limited || rules.retry.contains(&status)) {
                         return last;
@@ -524,6 +513,7 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
                 hh.effect("known", json!(id), || json!(live))
             }))?;
             raw.set("html", Function::new(ctx.clone(), pure(|v| json!(helpers::html(v.as_str().unwrap_or_default())))))?;
+            raw.set("script_json", Function::new(ctx.clone(), pure(|v| helpers::script_json(v["html"].as_str().unwrap_or_default(), v["marker"].as_str().unwrap_or_default()))))?;
             raw.set("select", Function::new(ctx.clone(), pure(|v| helpers::select(v["html"].as_str().unwrap_or_default(), v["css"].as_str().unwrap_or_default()))))?;
             raw.set("workplace_text", Function::new(ctx.clone(), pure(|v| json!(helpers::workplace_text(v.as_str().unwrap_or_default())))))?;
             raw.set("month", Function::new(ctx.clone(), pure(|v| json!(helpers::month(&v)))))?;

@@ -37,7 +37,11 @@ pub fn to_json(xml: &str) -> anyhow::Result<Value> {
             Event::GeneralRef(r) => {
                 if let Some(top) = stack.last_mut() {
                     let name: &str = r.as_ref();
-                    top.2.push_str(&crate::helpers::decode(&format!("&{name};")));
+                    match (r.resolve_char_ref()?, quick_xml::escape::resolve_html5_entity(name)) {
+                        (Some(c), _) => top.2.push(c),
+                        (None, Some(text)) => top.2.push_str(text),
+                        (None, None) => top.2.push_str(&format!("&{name};")),
+                    }
                 }
             }
             Event::CData(c) => {
