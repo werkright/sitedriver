@@ -378,10 +378,11 @@ impl Host {
                     };
                     let limited = (status == 429 && !rules.ignore.contains(&status)) || rules.rate_limited.contains(&status);
                     let backoff = if limited { 15 * u64::from(attempt + 1) } else { 1 << attempt };
-                    // Retry-After is seconds or an HTTP date.
+                    // Retry-After is seconds or an HTTP date. Some sites send 0 while they throttle, which says nothing.
                     let after = headers.get("retry-after").and_then(Value::as_str).and_then(|v| {
                         v.parse().ok().or_else(|| u64::try_from(chrono::DateTime::parse_from_rfc2822(v).ok()?.timestamp() - chrono::Utc::now().timestamp()).ok())
                     });
+                    let after = after.filter(|s| *s > 0);
                     wait = Duration::from_secs(after.unwrap_or(backoff).min(120));
                     last = json!({ "ok": { "status": status, "headers": headers, "text": text } });
                     if !(limited || rules.retry.contains(&status)) {
