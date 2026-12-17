@@ -26,7 +26,17 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: docker/chrome
-          push: true
+          pull: true
+          load: true
           tags: |
             ghcr.io/werkright/sitedriver-chrome:latest
             ghcr.io/werkright/sitedriver-chrome:${{ github.sha }}
+      # An image with a known fixable HIGH or CRITICAL vulnerability is never pushed.
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ghcr.io/werkright/sitedriver-chrome:${{ github.sha }}
+          scanners: vuln
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+      - run: docker push --all-tags ghcr.io/werkright/sitedriver-chrome
