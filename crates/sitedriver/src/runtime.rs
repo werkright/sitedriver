@@ -42,6 +42,7 @@ const ctx = harden({
   random: () => call('random'),
   sleep: (ms) => call('sleep', ms),
   html: (s) => callSync('html', s == null ? '' : String(s)),
+  markdown: (s) => callSync('markdown', s == null ? '' : String(s)),
   iso: (s) => callSync('iso', s == null ? '' : String(s)),
   date: (v) => callSync('date', v === undefined ? null : v),
   pay: (min, max, currency, period) => callSync('pay', { min, max, currency, period }),
@@ -540,6 +541,7 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
                 hh.effect("known", json!(id), || json!(live))
             }))?;
             raw.set("html", Function::new(ctx.clone(), pure(|v| json!(helpers::html(v.as_str().unwrap_or_default())))))?;
+            raw.set("markdown", Function::new(ctx.clone(), pure(|v| json!(helpers::markdown(v.as_str().unwrap_or_default())))))?;
             raw.set("script_json", Function::new(ctx.clone(), pure(|v| helpers::script_json(v["html"].as_str().unwrap_or_default(), v["marker"].as_str().unwrap_or_default()))))?;
             raw.set("select", Function::new(ctx.clone(), pure(|v| helpers::select(v["html"].as_str().unwrap_or_default(), v["css"].as_str().unwrap_or_default()))))?;
             raw.set("workplace_text", Function::new(ctx.clone(), pure(|v| json!(helpers::workplace_text(v.as_str().unwrap_or_default())))))?;

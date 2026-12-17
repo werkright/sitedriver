@@ -85,7 +85,7 @@ export async function collect(ctx: Ctx, tenant: Tenant) {
       url: j.absolute_url,
       title: j.title,
       posted_at: ctx.date(j.first_published ?? j.updated_at),
-      description: ctx.html(j.content),
+      description: ctx.markdown(j.content),
     });
   }
 }
@@ -123,6 +123,7 @@ Clock and randomness (done)
 Pure helpers (done)
 
 - `html(s)` parsed with an html5 parser: block elements to line breaks, list items to bullets, entities decoded (also markup sent entity encoded), whitespace tidied, line breaks of plain text mixed into markup kept.
+- `markdown(s)` html to the Markdown subset a page renders as structure: `## ` headings, `- ` and `1. ` list items (two spaces per nesting level, no blank line between items), `**bold**`, paragraphs split by one blank line, link text only. Entity encoded markup and plain text are read like `html`. For descriptions, `html` stays the plain text for titles and fields.
 - `select(html, css)` every match of a CSS selector as `{ text, raw, html, attrs }` (`text` whitespace collapsed, `raw` as is).
 - `date(v)` rfc3339, rfc2822, epoch seconds or milliseconds, a leading `yyyy-mm-dd` or a German `dd.mm.yyyy` (or `dd-mm-yyyy`), to rfc3339 UTC.
 - `month(v)` a start like `01.03.2027`, `03/2027`, `01/27`, `März 2027`, `Februar/März 2027` (the first) or `Mar 2027` to `yyyy-mm`.
