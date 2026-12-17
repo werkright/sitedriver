@@ -365,7 +365,10 @@ impl Host {
                     let status = res.status().as_u16();
                     let headers: serde_json::Map<String, Value> =
                         res.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_string(), Value::String(v.to_str().ok()?.to_string())))).collect();
-                    let text = res.text().await.unwrap_or_default();
+                    let text = match read_capped(res).await {
+                        Ok(text) => text,
+                        Err(why) => return json!({ "error": format!("{url}: {why}"), "kind": "TooLarge" }),
+                    };
                     let limited = (status == 429 && !rules.ignore.contains(&status)) || rules.rate_limited.contains(&status);
                     let backoff = if limited { 15 * u64::from(attempt + 1) } else { 1 << attempt };
                     // Retry-After is seconds or an HTTP date.
@@ -438,6 +441,31 @@ pub fn tidy(v: Value) -> Value {
         Value::Object(map) => Value::Object(map.into_iter().map(|(k, x)| (k, tidy(x))).filter(|(_, x)| !matches!(x, Value::String(s) if s.is_empty()) && !x.is_null()).collect()),
         other => other,
     }
+}
+
+/// The largest answer a flow may read. Each answer is held several times (text, decoded tree, the string the
+/// sandbox receives), outside the sandbox memory limit, so one huge feed could take the whole process.
+const MAX_RESPONSE: usize = 32 << 20;
+
+/// Reads the body up to `MAX_RESPONSE` and decodes it by the charset of its Content-Type, UTF-8 when none is named.
+async fn read_capped(mut res: reqwest::Response) -> Result<String, String> {
+    let charset = res
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').find_map(|p| p.trim().strip_prefix("charset=").map(|c| c.trim_matches('"').to_string())));
+    let encoding = charset.and_then(|c| encoding_rs::Encoding::for_label(c.as_bytes())).unwrap_or(encoding_rs::UTF_8);
+    if res.content_length().is_some_and(|n| n > MAX_RESPONSE as u64) {
+        return Err(format!("answer larger than {} MB", MAX_RESPONSE >> 20));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > MAX_RESPONSE {
+            return Err(format!("answer larger than {} MB", MAX_RESPONSE >> 20));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(encoding.decode(&body).0.into_owned())
 }
 
 fn decorate(mut res: Value, decode: Decode) -> String {
