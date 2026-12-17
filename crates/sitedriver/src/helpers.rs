@@ -250,7 +250,9 @@ pub fn iso(country: &str) -> Option<String> {
     if let Some((_, last)) = country.rsplit_once(',') {
         return iso(last).or_else(|| iso(country.replace(',', " ").trim()));
     }
-    COUNTRIES.get(&country.trim().to_lowercase()).cloned()
+    let name = country.trim().to_lowercase();
+    // Abbreviations come dotted too: U.S., U.K., U.S.A.
+    COUNTRIES.get(&name).or_else(|| COUNTRIES.get(&name.replace('.', ""))).cloned()
 }
 
 pub fn workplace(remote: Option<bool>, hybrid: Option<bool>, onsite: Option<bool>) -> Option<String> {
@@ -324,12 +326,51 @@ pub fn currency_code(raw: &str) -> Option<String> {
 }
 
 const PERIODS: &[(&str, &[&str])] = &[
-    ("hour", &["hour", "hr", "stunde", "std", "uur", "heure"]),
+    ("hour", &["hour", "hr", "h", "stunde", "stündlich", "std", "uur", "heure"]),
     ("day", &["day", "daily", "tag", "pt", "dag", "jour"]),
     ("week", &["week", "woche", "semaine"]),
     ("month", &["month", "monat", "maand", "mois"]),
-    ("year", &["year", "annual", "annum", "yearly", "jahr", "p.a", "jaar", "an"]),
+    ("year", &["year", "annual", "annum", "yearly", "jahr", "jährlich", "p.a", "jaar", "an"]),
 ];
+
+static AMOUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+(?:[.,']\d{3})*)(?:[.,](\d{1,2}))?(?:\s*(k)\b)?(\s*%)?").unwrap());
+static MONEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(us\$|c\$|a\$|chf|eur|usd|gbp|€|\$|£|₹)").unwrap());
+static CAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\W*(bis zu|bis|max\.?|maximal|up to|to)\b").unwrap());
+static FLOOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\W*(ab|from|min\.?|mindestens|starting at)\b").unwrap());
+
+/// Pay as a source writes it, to `{ min, max, currency, period }`: "65,00 EUR/h", "80 - 95 €/Stunde", "bis 4.500 EUR
+/// brutto monatlich", "$120k – $150k", "EUR 60.000 - EUR 70.000 per annum", "ab 600 € pro Tag". `period` is used
+/// when the text names none. Without a currency it is not read as pay (a pay grade, a share like 80-100 %).
+pub fn pay_text(text: &str, period: Option<&str>) -> Value {
+    let Some(currency) = MONEY.find(text).and_then(|m| currency_code(m.as_str())) else { return Value::Null };
+    let mut amounts: Vec<(f64, bool)> = AMOUNT
+        .captures_iter(text)
+        .filter(|c| c.get(4).is_none())
+        .filter_map(|c| {
+            let whole: f64 = c[1].replace(['.', ',', '\''], "").parse().ok()?;
+            let cents = c.get(2).map_or(0.0, |d| format!("0.{}", d.as_str()).parse().unwrap_or(0.0));
+            let k = c.get(3).is_some();
+            Some(((whole + cents) * if k { 1000.0 } else { 1.0 }, k))
+        })
+        .take(2)
+        .collect();
+    // "90-110k": the k of the upper bound counts for the lower one too.
+    if let [(lo, false), (hi, true)] = amounts.as_mut_slice()
+        && *lo * 1000.0 <= *hi * 1.5
+    {
+        *lo *= 1000.0;
+    }
+    let amounts: Vec<f64> = amounts.into_iter().map(|(a, _)| a).collect();
+    let (min, max) = match amounts.as_slice() {
+        [] => return Value::Null,
+        [one] if CAP.is_match(text) => (None, Some(*one)),
+        [one] if FLOOR.is_match(text) => (Some(*one), None),
+        [one] => (Some(*one), Some(*one)),
+        [lo, hi, ..] => (Some(*lo), Some(*hi)),
+    };
+    let period = period_word(text).or_else(|| period.and_then(period_word));
+    json!({ "min": min, "max": max, "currency": currency, "period": period })
+}
 
 /// Pay period word in English, German, Dutch or French to hour, day, week, month or year.
 pub fn period_word(raw: &str) -> Option<&'static str> {

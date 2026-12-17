@@ -46,6 +46,7 @@ const ctx = harden({
   iso: (s) => callSync('iso', s == null ? '' : String(s)),
   date: (v) => callSync('date', v === undefined ? null : v),
   pay: (min, max, currency, period) => callSync('pay', { min, max, currency, period }),
+  pay_text: (text, period) => callSync('pay_text', { text: text == null ? '' : String(text), period }),
   workplace: (remote, hybrid, onsite) => (typeof remote === 'string' ? callSync('workplace_text', remote) : callSync('workplace', { remote, hybrid, onsite })),
   month: (v) => callSync('month', v === undefined ? null : v),
   known: (id) => callSync('known', String(id)),
@@ -559,6 +560,7 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
             raw.set("month", Function::new(ctx.clone(), pure(|v| json!(helpers::month(&v)))))?;
             raw.set("iso", Function::new(ctx.clone(), pure(|v| json!(helpers::iso(v.as_str().unwrap_or_default())))))?;
             raw.set("date", Function::new(ctx.clone(), pure(|v| json!(helpers::date(&v)))))?;
+            raw.set("pay_text", Function::new(ctx.clone(), pure(|v| helpers::pay_text(v["text"].as_str().unwrap_or_default(), v["period"].as_str()))))?;
             raw.set("pay", Function::new(ctx.clone(), pure(|v| helpers::pay(&v["min"], &v["max"], &v["currency"], &v["period"]))))?;
             raw.set("workplace", Function::new(ctx.clone(), pure(|v| json!(helpers::workplace(v["remote"].as_bool(), v["hybrid"].as_bool(), v["onsite"].as_bool())))))?;
             ctx.globals().set("__host", raw)?;

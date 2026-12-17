@@ -129,8 +129,9 @@ Pure helpers (done)
 - `month(v)` a start like `01.03.2027`, `03/2027`, `01/27`, `März 2027`, `Februar/März 2027` (the first) or `Mar 2027` to `yyyy-mm`.
 - `jsonld(html, type = "JobPosting")` the first JSON-LD object of that type, `@graph` and arrays searched, raw line breaks in strings tolerated, broken blocks skipped.
 - `script_json(html, marker)` the JSON value a page script assigns after `marker` (for example `window.__STATE__=`), cut by matching brackets.
-- `iso(country)` ISO 3166 alpha 2 from a code, the ISO and unofficial names and the names in English, German, Dutch, French, Italian, Spanish and Polish (country data from keshvar). For a place like `Munich, Bavaria, Germany` it reads the last part.
+- `iso(country)` ISO 3166 alpha 2 from a code (dotted forms like `U.S.` too), the ISO and unofficial names and the names in English, German, Dutch, French, Italian, Spanish and Polish (country data from keshvar). For a place like `Munich, Bavaria, Germany` it reads the last part.
 - `pay(min, max, currency, period)` to `{ min, max, currency, period }`, currency from ISO codes, symbols or names, period from words in English, German, Dutch and French.
+- `pay_text(text, period?)` the same from what a source writes: `65,00 EUR/h`, `80 - 95 €/Stunde`, `bis 4.500 EUR brutto monatlich`, `$120k – $150k`, `EUR 60.000 - EUR 70.000 per annum`, `ab 600 € pro Tag`. `period` is used when the text names none, a text without a currency is not pay.
 - `workplace(remote, hybrid, onsite)` from flags, or `workplace(text)` from what a source writes (`60 % remote`, `Remote (30 %)`, `50% vor Ort`, `Hybrid`, `Fully remote`, `München/Remote` is hybrid; in a text over 120 characters only a stated share counts), and `list(x)` (always an array).
 - Planned: `jq(value, expr)`, `xpath(xml, expr)`.
 
