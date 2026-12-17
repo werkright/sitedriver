@@ -16,16 +16,29 @@ pub struct Entry {
     pub ms: u64,
 }
 
+/// Whether a run keeps its host calls. A kept journal holds every answer, whole pages included, for the run's
+/// lifetime, so live runs that nobody replays leave it off.
+pub enum Journaling {
+    Off,
+    Record,
+    /// Effects are answered from these entries instead of the network or the clock.
+    Replay(Vec<Entry>),
+}
+
 #[derive(Debug, Default)]
 pub struct Journal {
+    keep: bool,
     entries: RefCell<Vec<Entry>>,
     replay: RefCell<Option<VecDeque<Entry>>>,
 }
 
 impl Journal {
-    /// Replay mode: effects are answered from these entries instead of the network or the clock.
-    pub fn replaying(entries: Vec<Entry>) -> Self {
-        Self { entries: RefCell::default(), replay: RefCell::new(Some(entries.into())) }
+    pub fn new(mode: Journaling) -> Self {
+        match mode {
+            Journaling::Off => Self::default(),
+            Journaling::Record => Self { keep: true, ..Self::default() },
+            Journaling::Replay(entries) => Self { keep: true, entries: RefCell::default(), replay: RefCell::new(Some(entries.into())) },
+        }
     }
 
     pub fn is_replay(&self) -> bool {
@@ -53,12 +66,15 @@ impl Journal {
     }
 
     pub fn push(&self, call: &str, args: Value, result: Value, ms: u64) {
+        if !self.keep {
+            return;
+        }
         let mut entries = self.entries.borrow_mut();
         let seq = entries.len() as u64;
         entries.push(Entry { seq, call: call.into(), args, result, ms });
     }
 
-    pub fn entries(&self) -> Vec<Entry> {
-        self.entries.borrow().clone()
+    pub fn take(&self) -> Vec<Entry> {
+        std::mem::take(&mut *self.entries.borrow_mut())
     }
 }

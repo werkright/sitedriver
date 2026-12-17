@@ -3,13 +3,18 @@
 
 use crate::runtime::{Browser, LocalFuture};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
+
+/// Chrome keeps memory of every page a tab showed, so a long run moves to a fresh tab this often. Cookies live in
+/// the profile, a signed in session carries over.
+const PAGES_PER_TAB: u32 = 50;
 
 #[derive(Default)]
 pub struct Chrome {
     tab: RefCell<Option<Rc<(sitedriver_browser::Browser, sitedriver_browser::Tab)>>>,
+    pages: Cell<u32>,
 }
 
 impl Chrome {
@@ -24,11 +29,30 @@ impl Chrome {
         *self.tab.borrow_mut() = Some(t.clone());
         Ok(t)
     }
+
+    async fn fresh_tab(&self) -> Result<(), String> {
+        let Some(old) = self.tab.borrow_mut().take() else { return Ok(()) };
+        let (browser, tab) = match Rc::try_unwrap(old) {
+            Ok(pair) => pair,
+            Err(shared) => {
+                *self.tab.borrow_mut() = Some(shared);
+                return Ok(());
+            }
+        };
+        let next = browser.tab().await.map_err(|e| format!("tab: {e:#}"))?;
+        tab.close().await;
+        *self.tab.borrow_mut() = Some(Rc::new((browser, next)));
+        Ok(())
+    }
 }
 
 impl Browser for Chrome {
     fn goto<'a>(&'a self, url: &'a str, timeout: Duration) -> LocalFuture<'a, Result<Value, String>> {
         Box::pin(async move {
+            self.pages.set(self.pages.get() + 1);
+            if self.pages.get() % PAGES_PER_TAB == 0 {
+                self.fresh_tab().await?;
+            }
             let t = self.tab().await?;
             let visit = t.1.goto(url, timeout).await.map_err(|e| format!("{e:#}"))?;
             Ok(json!(visit))

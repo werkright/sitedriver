@@ -3,7 +3,7 @@
 //! effect is journaled; in replay the journal answers instead of the network and the clock.
 
 use crate::helpers;
-use crate::journal::{Entry, Journal};
+use crate::journal::{Entry, Journal, Journaling};
 use crate::spec::{Decode, Request, Rules};
 use rquickjs::prelude::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Object, Promise};
@@ -94,7 +94,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { time: Duration::from_secs(120), memory_bytes: 512 << 20 }
+        Self { time: Duration::from_secs(120), memory_bytes: 256 << 20 }
     }
 }
 
@@ -226,9 +226,8 @@ impl Host {
         std::mem::take(&mut *self.records.borrow_mut())
     }
 
-    pub fn new(shared: Rc<Shared>, known: HashSet<String>, replay: Option<Vec<Entry>>) -> Rc<Self> {
-        let journal = replay.map_or_else(Journal::default, Journal::replaying);
-        Rc::new(Self { shared, known, journal, records: RefCell::default() })
+    pub fn new(shared: Rc<Shared>, known: HashSet<String>, journaling: Journaling) -> Rc<Self> {
+        Rc::new(Self { shared, known, journal: Journal::new(journaling), records: RefCell::default() })
     }
 
     /// Answers a host call from the journal in replay, else runs it live and records it.
@@ -547,7 +546,7 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
         Some(err) => Err(Failure { kind: parsed["kind"].as_str().unwrap_or("Error").into(), message: err.as_str().unwrap_or_default().into() }),
         None => Ok(parsed["ok"].clone()),
     };
-    Ok(Outcome { records: host.take_records(), journal: host.journal.entries(), result, unused: host.journal.leftover() })
+    Ok(Outcome { records: host.take_records(), journal: host.journal.take(), result, unused: host.journal.leftover() })
 }
 
 fn now_ms() -> u64 {

@@ -1,6 +1,6 @@
 //! Running a manifest's flow from files: tenants, inputs, known ids, NDJSON output, journals and replay.
 
-use crate::journal::Entry;
+use crate::journal::{Entry, Journaling};
 use crate::runtime::{self, Browser, Host, Limits, Pacer, Records, Shared};
 use crate::spec::Manifest;
 use anyhow::{Context, Result};
@@ -116,8 +116,8 @@ impl Site {
     }
 
     /// Runs the flow for one scope, live or (with `replay`) against a journal.
-    pub async fn run(&self, shared: &Rc<Shared>, arg: &Value, known: HashSet<String>, replay: Option<Vec<Entry>>) -> Result<runtime::Outcome> {
-        self.run_on(Host::new(shared.clone(), known, replay), arg).await
+    pub async fn run(&self, shared: &Rc<Shared>, arg: &Value, known: HashSet<String>, journaling: Journaling) -> Result<runtime::Outcome> {
+        self.run_on(Host::new(shared.clone(), known, journaling), arg).await
     }
 
     /// Runs the flow on a host the caller keeps, so it can take records while the run goes on.
@@ -159,7 +159,12 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
     let started = Instant::now();
     let (mut records, mut gone, mut failed) = (0usize, 0usize, 0usize);
     for (scope, arg) in &args {
-        let outcome = spec.run(&shared, arg, known_ids.remove(scope).unwrap_or_default(), recorded.as_ref().map(|r| r.entries.clone())).await?;
+        let journaling = match (&recorded, &journal_dir) {
+            (Some(r), _) => Journaling::Replay(r.entries.clone()),
+            (None, Some(_)) => Journaling::Record,
+            (None, None) => Journaling::Off,
+        };
+        let outcome = spec.run(&shared, arg, known_ids.remove(scope).unwrap_or_default(), journaling).await?;
         for (kind, record) in &outcome.records {
             writeln!(sink, "{}", json!({ "scope": scope, "type": kind, "record": record }))?;
         }
