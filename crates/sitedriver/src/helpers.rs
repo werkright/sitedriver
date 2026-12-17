@@ -5,27 +5,76 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
-static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").unwrap());
-static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<li\b[^>]*>").unwrap());
-static BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</?(?:br|p|div|h[1-6]|tr|ul|ol|li|section|article|blockquote)\b[^>]*>").unwrap());
-static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^\S\n]+").unwrap());
-static BEFORE_PUNCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" +([,.;:!?)])(\s|$)").unwrap());
-static BLANK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
-
 pub fn decode(x: &str) -> String {
     html_escape::decode_html_entities(x).into_owned()
 }
 
-/// Html (often entity encoded) to text that keeps paragraphs and lists, for rendering with pre-line.
+/// Html to text that keeps paragraphs and lists, for rendering with pre-line.
 pub fn html(input: &str) -> String {
-    let once = decode(input);
-    let items = ITEM.replace_all(&once, "\n• ");
-    let blocks = BLOCK.replace_all(&items, "\n");
-    let text = decode(&TAG.replace_all(&blocks, " "));
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let joined = SPACES.replace_all(&lines.join("\n"), " ").lines().map(str::trim).collect::<Vec<_>>().join("\n");
-    let tidy = BEFORE_PUNCT.replace_all(&joined, "$1$2");
-    BLANK.replace_all(&tidy, "\n\n").trim().to_string()
+    let once = text(input);
+    // Feeds that encode their markup (`&lt;p&gt;`, `&amp;#xa;`) leave tags or entities in the text, a second pass reads them.
+    if ENCODED.is_match(&once) { text(&once) } else { once }
+}
+
+static ENCODED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</?[a-zA-Z][^<>]*>|&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);").unwrap());
+
+fn text(input: &str) -> String {
+    let mut raw = String::new();
+    text_of(scraper::Html::parse_fragment(input).root_element(), &mut raw);
+    let mut out = String::new();
+    let mut blank = false;
+    for line in raw.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")) {
+        if line.is_empty() {
+            blank = !out.is_empty();
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank { "\n\n" } else { "\n" });
+        }
+        out.push_str(&BEFORE_PUNCT.replace_all(&line, "$1$2"));
+        blank = false;
+    }
+    out
+}
+
+static BEFORE_PUNCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r" +([,.;:!?)])(\s|$)").unwrap());
+
+const BLOCKS: &[&str] = &["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "ul", "ol", "li", "dl", "dt", "dd", "table", "section", "article", "header", "footer", "blockquote", "pre", "hr"];
+
+fn text_of(el: scraper::ElementRef, out: &mut String) {
+    for child in el.children() {
+        match child.value() {
+            // Feeds mix plain text into markup, its line breaks are kept.
+            scraper::Node::Text(t) => out.extend(t.chars().map(|c| if c.is_whitespace() && c != '\n' { ' ' } else { c })),
+            scraper::Node::Element(e) => {
+                let name = e.name();
+                if matches!(name, "script" | "style" | "template") {
+                    continue;
+                }
+                if name == "br" {
+                    out.push('\n');
+                    continue;
+                }
+                if matches!(name, "td" | "th") {
+                    out.push(' ');
+                }
+                let block = BLOCKS.contains(&name);
+                if block {
+                    out.push('\n');
+                }
+                if name == "li" {
+                    out.push_str("• ");
+                }
+                if let Some(inner) = scraper::ElementRef::wrap(child) {
+                    text_of(inner, out);
+                }
+                if block {
+                    out.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 static DOTTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{1,2})[.-](\d{1,2})[.-](\d{4})\b").unwrap());
@@ -51,34 +100,23 @@ pub fn date(v: &Value) -> Option<String> {
     parsed.map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
 }
 
-static COUNTRIES: LazyLock<std::collections::HashMap<String, &'static str>> = LazyLock::new(|| {
+/// Lower case ISO names, unofficial names, codes and the names in the market languages, to ISO 3166 alpha 2.
+static COUNTRIES: LazyLock<std::collections::HashMap<String, String>> = LazyLock::new(|| {
     let mut map = std::collections::HashMap::new();
-    for c in rust_iso3166::ALL {
-        map.insert(c.name.to_lowercase(), c.alpha2);
-        map.insert(c.alpha3.to_lowercase(), c.alpha2);
-        if let Some((short, _)) = c.name.split_once(" (") {
-            map.entry(short.to_lowercase()).or_insert(c.alpha2);
+    for c in keshvar::CountryIterator::new() {
+        let code = c.alpha2().to_string().to_uppercase();
+        let translated = ["en", "de", "nl", "fr", "it", "es", "pl"].into_iter().filter_map(|l| c.translations().get(l).copied());
+        let alpha3 = c.alpha3().to_string();
+        let names = [c.iso_short_name(), c.iso_long_name(), &code, &alpha3].into_iter().chain(c.unofficial_name_list().iter().copied()).chain(translated);
+        for name in names {
+            map.entry(name.to_lowercase()).or_insert_with(|| code.clone());
         }
     }
-    for (alias, code) in ALIASES {
-        map.insert((*alias).to_string(), *code);
+    for (alias, code) in [("oesterreich", "AT"), ("scotland", "GB"), ("korea", "KR"), ("uae", "AE"), ("emirates", "AE")] {
+        map.insert(alias.to_string(), code.to_string());
     }
     map
 });
-
-/// Common English short forms and the German and Dutch names job boards use.
-const ALIASES: &[(&str, &str)] = &[
-    ("deutschland", "DE"), ("österreich", "AT"), ("oesterreich", "AT"), ("schweiz", "CH"), ("suisse", "CH"), ("svizzera", "CH"),
-    ("niederlande", "NL"), ("nederland", "NL"), ("the netherlands", "NL"), ("holland", "NL"), ("belgien", "BE"), ("belgië", "BE"),
-    ("luxemburg", "LU"), ("frankreich", "FR"), ("italien", "IT"), ("spanien", "ES"), ("polen", "PL"), ("tschechien", "CZ"),
-    ("czech republic", "CZ"), ("dänemark", "DK"), ("schweden", "SE"), ("norwegen", "NO"), ("finnland", "FI"), ("irland", "IE"),
-    ("großbritannien", "GB"), ("vereinigtes königreich", "GB"), ("united kingdom", "GB"), ("uk", "GB"), ("great britain", "GB"),
-    ("england", "GB"), ("scotland", "GB"), ("usa", "US"), ("us", "US"), ("united states", "US"), ("vereinigte staaten", "US"),
-    ("russia", "RU"), ("south korea", "KR"), ("korea", "KR"), ("vietnam", "VN"), ("turkey", "TR"), ("türkei", "TR"),
-    ("iran", "IR"), ("taiwan", "TW"), ("bolivia", "BO"), ("venezuela", "VE"), ("tanzania", "TZ"), ("moldova", "MD"),
-    ("ungarn", "HU"), ("rumänien", "RO"), ("griechenland", "GR"), ("kroatien", "HR"), ("slowakei", "SK"), ("slowenien", "SI"),
-    ("uae", "AE"), ("emirates", "AE"), ("indien", "IN"), ("china", "CN"), ("japan", "JP"), ("kanada", "CA"), ("australien", "AU"),
-];
 
 /// Country name (English, German, Dutch), alpha 2 or alpha 3 code to ISO 3166 alpha 2.
 pub fn iso(country: &str) -> Option<String> {
@@ -86,12 +124,7 @@ pub fn iso(country: &str) -> Option<String> {
     if let Some((_, last)) = country.rsplit_once(',') {
         return iso(last).or_else(|| iso(country.replace(',', " ").trim()));
     }
-    let v = country.trim().to_lowercase();
-    if let Some(code) = COUNTRIES.get(&v) {
-        return Some((*code).to_string());
-    }
-    let upper = v.to_uppercase();
-    rust_iso3166::from_alpha2(&upper).map(|_| upper)
+    COUNTRIES.get(&country.trim().to_lowercase()).cloned()
 }
 
 pub fn workplace(remote: Option<bool>, hybrid: Option<bool>, onsite: Option<bool>) -> Option<String> {

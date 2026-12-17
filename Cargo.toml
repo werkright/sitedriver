@@ -24,7 +24,7 @@ quick-xml = "0.42"
 oxc = { version = "0.163", features = ["transformer", "codegen", "semantic"] }
 regex = "1"
 html-escape = "0.3"
-rust_iso3166 = "0.2"
+keshvar = { version = "0.7", features = ["translations"] }
 scraper = "0.29"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "gzip", "rustls", "query", "charset"] }
 rquickjs = { version = "0.15", features = ["futures"] }
