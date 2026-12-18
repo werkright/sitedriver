@@ -33,6 +33,9 @@ urls:
 auth:                         # ctx.http({ auth: "api" }) adds it, secrets come from SITEDRIVER_SECRET_<NAME>
   api: { type: bearer, token: "{{ secrets.api_token }}" }   # done: basic, bearer, api_key (header or query). planned: oauth2_client_credentials, login_flow
 
+network:                      # optional
+  exit: uk                    # every request through the proxy in SITEDRIVER_EXIT_UK, for sites that answer only from some countries; the run fails when it is missing
+
 source:                       # for collection flows
   legal: low                  # low, medium, high, your own classification
   interval_minutes: 360

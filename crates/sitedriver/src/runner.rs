@@ -104,7 +104,14 @@ impl Site {
 
     /// The client, pacing, record rules, browser and auth every run of this site shares.
     pub fn shared(&self, records: Rc<dyn Records>, browser: Option<Rc<dyn Browser>>) -> Result<Rc<Shared>> {
-        let client = reqwest::Client::builder().user_agent(USER_AGENT).timeout(std::time::Duration::from_secs(30)).gzip(true).build()?;
+        let mut builder = reqwest::Client::builder().user_agent(USER_AGENT).timeout(std::time::Duration::from_secs(30)).gzip(true);
+        // A site behind a country check runs through its named exit, never directly when the exit is missing.
+        if let Some(exit) = self.manifest.network.as_ref().and_then(|n| n.exit.as_deref()) {
+            let var = format!("SITEDRIVER_EXIT_{}", exit.to_uppercase());
+            let proxy = std::env::var(&var).with_context(|| format!("the site needs the exit {exit}, set {var}"))?;
+            builder = builder.proxy(reqwest::Proxy::all(&proxy).with_context(|| format!("{var} is no proxy URL"))?);
+        }
+        let client = builder.build()?;
         Ok(Rc::new(Shared {
             client,
             pacer: Pacer::new(self.manifest.limits.as_ref().and_then(|l| l.requests_per_minute)),

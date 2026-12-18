@@ -41,6 +41,8 @@ pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenants: Option<Tenants>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
@@ -89,6 +91,16 @@ pub struct Tenants {
 }
 
 /// Enforced by the engine per identity and host.
+/// How the site's requests leave the machine.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    /// A named exit for sites that answer only from some countries: every request goes through the proxy in
+    /// `SITEDRIVER_EXIT_<NAME>` (`uk` reads `SITEDRIVER_EXIT_UK`, for example an HTTP proxy of a VPN container).
+    #[serde(default)]
+    pub exit: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
