@@ -34,10 +34,11 @@ Flows are TypeScript, sitedriver strips the types itself (oxc), no JS toolchain 
 - `ctx.http` with status rules, retries, 429 backoff, charset decoding, JSON and XML decoding, and auth blocks (basic, bearer, API key) whose secrets come from `SITEDRIVER_SECRET_<NAME>`.
 - `ctx.goto` and `ctx.page_fetch` in a real Chrome (feature `chrome`, on by default).
 - Records with app defined rules, `ctx.known` and `ctx.keep`, snapshot and delta sources.
-- Helpers for HTML text, CSS selection, dates, countries, currencies and pay.
+- Page input with real mouse and key events (`click`, `fill`, `choose`, `upload`, `wait`), handoff to a person, approval tokens and `final` for irreversible steps, `--dry-run`.
+- Helpers for HTML text and Markdown, CSS selection, dates, countries, currencies and pay.
 - Journals and strict offline replay, including emitted records.
 
-Planned: clicks, typing and uploads with real input events, human handoff, approval tokens and `final` for irreversible steps, dry runs, health checks, OAuth client credentials and login flows as auth. The full format is in [docs/spec.md](docs/spec.md).
+Planned: health checks, OAuth client credentials and login flows as auth, `cookies()` and `storage()`, `jq` and `xpath`. The full format is in [docs/spec.md](docs/spec.md).
 
 ## Browser
 
