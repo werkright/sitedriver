@@ -1,0 +1,10 @@
+spec: sitedriver/v1
+version: 1
+sdk: 2026-12
+site: { name: Sandbox, kind: job-board }
+urls: { home: "http://127.0.0.1:9" }
+limits: { run_seconds: 2, memory_mb: 32 }
+flows:
+  escape: { file: flows.ts }
+  spin: { file: flows.ts }
+  hog: { file: flows.ts }

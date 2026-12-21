@@ -633,6 +633,8 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
     });
     let out: String = match tokio::time::timeout(limits.time, run).await {
         Ok(Ok(Ok(out))) => out,
+        // The interrupt handler stops a flow that runs past its time, QuickJS reports that as an engine error.
+        Ok(Ok(Err(_))) if now_ms() > deadline_ms.load(Ordering::Relaxed) => json!({ "error": format!("flow exceeded {:?}", limits.time), "kind": "Timeout" }).to_string(),
         // QuickJS reports an exhausted heap only as a failed job.
         Ok(Ok(Err(e))) if e.to_string().contains("queued job") => json!({ "error": format!("{e}, most likely the sandbox memory limit (limits.memory_mb)"), "kind": "EngineError" }).to_string(),
         Ok(Ok(Err(e))) => json!({ "error": e.to_string(), "kind": "EngineError" }).to_string(),
