@@ -191,7 +191,7 @@ impl Browser {
         // when two runs share one window.
         let mut target = CreateTargetParams::new("about:blank");
         target.new_window = Some(true);
-        Ok(Tab { page: self.inner.new_page(target).await? })
+        Ok(Tab { page: self.inner.new_page(target).await?, mouse: std::sync::Mutex::new((40.0 + fastrand::f64() * 200.0, 40.0 + fastrand::f64() * 120.0)) })
     }
 
     /// Ends this connection and leaves the browser running, for browsers reached with `SITEDRIVER_CDP_URL`.
@@ -208,6 +208,8 @@ impl Browser {
 
 pub struct Tab {
     page: chromey::Page,
+    /// Where the mouse is, so the next click moves from here instead of jumping.
+    mouse: std::sync::Mutex<(f64, f64)>,
 }
 
 impl Tab {
@@ -261,19 +263,23 @@ impl Tab {
         match action["do"].as_str().unwrap_or_default() {
             "click" => {
                 let at = self.locate(target, false).await?;
+                self.glide(at).await;
                 click(page, at.0, at.1).await;
                 settle().await;
                 Ok(Value::Null)
             }
             "fill" => {
                 let at = self.locate(target, true).await?;
+                self.glide(at).await;
                 click(page, at.0, at.1).await;
                 // `locate` with `select` selected the old value, Backspace removes it like a person would.
                 key(page, "Backspace", "Backspace", 8, None).await;
                 for c in action["value"].as_str().unwrap_or_default().chars() {
                     let text = c.to_string();
                     key(page, &text, "", 0, Some(&text)).await;
-                    tokio::time::sleep(Duration::from_millis(25 + fastrand::u64(0..45))).await;
+                    // People type in bursts: short gaps, a longer one after a word now and then.
+                    let pause = if c == ' ' && fastrand::u8(0..4) == 0 { 180 + fastrand::u64(0..260) } else { 35 + fastrand::u64(0..90) };
+                    tokio::time::sleep(Duration::from_millis(pause)).await;
                 }
                 Ok(Value::Null)
             }
@@ -329,6 +335,28 @@ impl Tab {
             }
             other => Err(format!("unknown page action {other:?}")),
         }
+    }
+
+    /// Moves the mouse to `to` along a slightly bent path that speeds up and slows down, as a hand does. An agent
+    /// whose cursor jumps from click to click is told apart from people by that alone.
+    async fn glide(&self, to: (f64, f64)) {
+        let from = *self.mouse.lock().unwrap();
+        let distance = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
+        let steps = (distance / 25.0).clamp(6.0, 40.0) as usize;
+        let bend = (fastrand::f64() - 0.5) * distance * 0.25;
+        let (nx, ny) = if distance > 0.0 { (-(to.1 - from.1) / distance, (to.0 - from.0) / distance) } else { (0.0, 0.0) };
+        for i in 1..=steps {
+            let t = i as f64 / steps as f64;
+            let eased = t * t * (3.0 - 2.0 * t);
+            let arc = (std::f64::consts::PI * t).sin() * bend;
+            let x = from.0 + (to.0 - from.0) * eased + nx * arc + (fastrand::f64() - 0.5);
+            let y = from.1 + (to.1 - from.1) * eased + ny * arc + (fastrand::f64() - 0.5);
+            if let Ok(e) = DispatchMouseEventParams::builder().r#type(DispatchMouseEventType::MouseMoved).x(x).y(y).button(MouseButton::None).buttons(0).modifiers(0).build() {
+                let _ = self.page.execute(e).await;
+            }
+            tokio::time::sleep(Duration::from_millis(8 + fastrand::u64(0..10))).await;
+        }
+        *self.mouse.lock().unwrap() = to;
     }
 
     /// Scrolls the first visible match into the middle of the window and returns its center. `select` also focuses
