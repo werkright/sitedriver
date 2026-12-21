@@ -5,6 +5,10 @@ description = "Site flows as TypeScript against a sandboxed host SDK, with recor
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 
 [features]
 default = ["chrome"]

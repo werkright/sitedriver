@@ -6,6 +6,9 @@ members = ["crates/sitedriver", "crates/sitedriver-browser"]
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/werkright/sitedriver"
+homepage = "https://github.com/werkright/sitedriver"
+keywords = ["scraping", "automation", "browser", "quickjs", "replay"]
+categories = ["web-programming", "command-line-utilities"]
 
 [workspace.dependencies]
 anyhow = "1"

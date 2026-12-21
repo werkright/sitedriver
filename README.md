@@ -16,7 +16,7 @@ export async function collect(ctx: Ctx, tenant: Tenant) {
 ## Use
 
 ```sh
-cargo install --git https://github.com/werkright/sitedriver sitedriver
+cargo install sitedriver
 
 sitedriver check sites/*/site.yml                          # validate manifests and their flow files
 sitedriver schema > manifest.json                          # JSON Schema of the manifest for editors and CI
