@@ -987,6 +987,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5286b48a73829e3541cd9f533359c01150f7879e2716796eda0631ad5fe7e668"
 
 [[package]]
+name = "htmd"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501a40656eea1339ac031895b1a4b4d4bf89c9411228a3dafe01e3db68c0e593"
+dependencies = [
+ "ego-tree",
+ "html5ever",
+]
+
+[[package]]
 name = "html5ever"
 version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2920,6 +2930,7 @@ dependencies = [
  "clap",
  "encoding_rs",
  "fastrand",
+ "htmd",
  "indexmap",
  "keshvar",
  "oxc",

@@ -28,6 +28,7 @@ oxc = { version = "0.163", features = ["transformer", "codegen", "semantic"] }
 regex = "1"
 keshvar = { version = "0.7", features = ["translations"] }
 scraper = "0.29"
+htmd = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "gzip", "rustls", "query", "charset"] }
 rquickjs = { version = "0.15", features = ["futures"] }
 tokio = { version = "1", features = ["rt", "macros", "time"] }

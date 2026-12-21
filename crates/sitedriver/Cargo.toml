@@ -29,6 +29,7 @@ quick-xml.workspace = true
 regex.workspace = true
 keshvar.workspace = true
 scraper.workspace = true
+htmd.workspace = true
 reqwest.workspace = true
 encoding_rs = "0.8"
 rquickjs.workspace = true

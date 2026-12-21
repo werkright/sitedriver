@@ -73,135 +73,23 @@ fn text_of(el: scraper::ElementRef, out: &mut String) {
     }
 }
 
-/// Html to the Markdown subset a page renders as structure: `## ` headings, `- ` and `1. ` list items (two spaces
-/// per nesting level, no blank line between items), `**bold**`, paragraphs split by one blank line. Plain text and
-/// entity encoded markup are read like `html`. Links keep only their text.
+/// Html to Markdown (htmd, CommonMark): links become their text, the job page shows no outbound links from ad text.
 pub fn markdown(input: &str) -> String {
     let once = text(input);
     let source = if ENCODED.is_match(&once) { once } else { input.to_string() };
-    let mut w = Md::default();
-    w.walk(scraper::Html::parse_fragment(&source).root_element());
-    tidy_markdown(&w.out)
+    MARKDOWN.convert(&source).unwrap_or_default().trim().to_string()
 }
 
-#[derive(Default)]
-struct Md {
-    out: String,
-    /// One entry per open list, the next number for an ordered one.
-    lists: Vec<Option<usize>>,
-    /// Inside a list item, blocks are only spaces, so an item never splits into paragraphs.
-    in_item: usize,
-}
-
-impl Md {
-    fn paragraph(&mut self) {
-        if self.in_item == 0 {
-            self.out.push_str("\n\n");
-        } else {
-            self.out.push(' ');
-        }
-    }
-
-    fn walk(&mut self, el: scraper::ElementRef) {
-        for child in el.children() {
-            match child.value() {
-                scraper::Node::Text(t) => self.out.extend(t.chars().map(|c| if c.is_whitespace() && c != '\n' { ' ' } else { c })),
-                scraper::Node::Element(e) => {
-                    let Some(inner) = scraper::ElementRef::wrap(child) else { continue };
-                    match e.name() {
-                        "script" | "style" | "template" => {}
-                        "br" => self.out.push('\n'),
-                        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if self.in_item == 0 => {
-                            let heading = collapse(&inner.text().collect::<String>());
-                            if !heading.is_empty() {
-                                self.out.push_str(&format!("\n\n## {heading}\n\n"));
-                            }
-                        }
-                        "strong" | "b" => {
-                            let bold = collapse(&inner.text().collect::<String>());
-                            if !bold.is_empty() {
-                                self.out.push_str(&format!(" **{bold}** "));
-                            }
-                        }
-                        name @ ("ul" | "ol") => {
-                            self.out.push_str(if self.in_item == 0 { "\n\n" } else { "\n" });
-                            self.lists.push((name == "ol").then_some(1));
-                            let depth = self.in_item;
-                            self.in_item = 0;
-                            self.walk(inner);
-                            self.in_item = depth;
-                            self.lists.pop();
-                            self.out.push_str(if self.in_item == 0 { "\n\n" } else { "\n" });
-                        }
-                        "li" => {
-                            let indent = "  ".repeat(self.lists.len().saturating_sub(1));
-                            let marker = match self.lists.last_mut() {
-                                Some(Some(n)) => {
-                                    *n += 1;
-                                    format!("{}. ", *n - 1)
-                                }
-                                _ => "- ".to_string(),
-                            };
-                            self.out.push_str(&format!("\n{indent}\u{1}{marker}"));
-                            self.in_item += 1;
-                            self.walk(inner);
-                            self.in_item -= 1;
-                            self.out.push('\n');
-                        }
-                        "td" | "th" => {
-                            self.out.push(' ');
-                            self.walk(inner);
-                        }
-                        name if BLOCKS.contains(&name) => {
-                            self.paragraph();
-                            self.walk(inner);
-                            self.paragraph();
-                        }
-                        _ => self.walk(inner),
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-fn collapse(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Whitespace collapsed per line, list indents kept (marked with \u{1} while walking), empty items and empty bold
-/// dropped, at most one blank line in a row and none between list items.
-fn tidy_markdown(raw: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for line in raw.lines() {
-        let (indent, rest) = match line.find('\u{1}') {
-            Some(i) if line[..i].trim().is_empty() => (line[..i].to_string(), &line[i + 1..]),
-            _ => (String::new(), line),
-        };
-        let body = BEFORE_PUNCT.replace_all(&collapse(rest), "$1$2").replace("** **", " ").replace("****", "");
-        let empty_item = EMPTY_ITEM.is_match(&body);
-        if body.is_empty() || empty_item {
-            if lines.last().is_some_and(|l| !l.is_empty()) {
-                lines.push(String::new());
-            }
-            continue;
-        }
-        let item = !indent.is_empty() || LIST_MARKER.is_match(&body);
-        // Items of one list follow each other directly.
-        if item && lines.len() >= 2 && lines.last().is_some_and(String::is_empty) && LIST_MARKER.is_match(lines[lines.len() - 2].trim_start()) {
-            lines.pop();
-        }
-        lines.push(format!("{indent}{body}"));
-    }
-    while lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    lines.join("\n")
-}
-
-static LIST_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:- |\d+\. )").unwrap());
-static EMPTY_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:-|\d+\.)$").unwrap());
+static MARKDOWN: LazyLock<htmd::HtmlToMarkdown> = LazyLock::new(|| {
+    use htmd::options::{BulletListMarker, HeadingStyle, Options};
+    htmd::HtmlToMarkdown::builder()
+        .skip_tags(vec!["script", "style", "template", "img", "iframe", "svg"])
+        .options(Options { heading_style: HeadingStyle::Atx, bullet_list_marker: BulletListMarker::Dash, ul_bullet_spacing: 1, ol_number_spacing: 1, ..Default::default() })
+        .add_handler(vec!["a"], |h: &dyn htmd::element_handler::Handlers, e: &htmd::element_handler::Element| {
+            Some(h.walk_children_content(e.node, e.context).into())
+        })
+        .build()
+});
 
 static DOTTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d{1,2})[.-](\d{1,2})[.-](\d{4})\b").unwrap());
 
