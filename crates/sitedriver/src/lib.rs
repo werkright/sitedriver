@@ -12,7 +12,6 @@ pub mod runner;
 pub mod runtime;
 pub mod spec;
 pub mod ts;
-pub mod xml;
 
 pub use check::{Problem, check};
 pub use spec::{FORMAT, Manifest};
