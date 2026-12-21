@@ -63,6 +63,10 @@ impl Browser for Chrome {
         Box::pin(async move { Ok(self.tab().await?.1.fetch(method, url, headers, body).await) })
     }
 
+    fn act<'a>(&'a self, action: &'a Value) -> LocalFuture<'a, Result<Value, String>> {
+        Box::pin(async move { self.tab().await?.1.act(action).await })
+    }
+
     fn close(&self) -> LocalFuture<'_, ()> {
         Box::pin(async move {
             let taken = self.tab.borrow_mut().take();

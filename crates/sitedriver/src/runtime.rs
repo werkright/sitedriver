@@ -72,6 +72,24 @@ const ctx = harden({
   select: (html, css) => { const r = callSync('select', { html: html == null ? '' : String(html), css }); if (!Array.isArray(r)) throw new TypeError(r.error); return r; },
   list: (x) => (x == null ? [] : Array.isArray(x) ? x : [x]),
   gone: (message) => { const e = new Error(message || 'gone'); e.name = 'Gone'; throw e; },
+  click: (target) => call('act', { do: 'click', target }),
+  fill: (target, value) => call('act', { do: 'fill', target, value: String(value) }),
+  choose: (target, value) => call('act', { do: 'choose', target, value: String(value) }),
+  upload: (target, files) => call('act', { do: 'upload', target, files: [].concat(files) }),
+  wait: (until) => call('act', Object.assign({}, until, { do: 'wait' })),
+  visible: (target) => call('act', { do: 'visible', target }),
+  page: () => call('act', { do: 'read' }),
+  eval: (code, opts) => call('act', { do: 'eval', code: String(code), world: (opts && opts.world) || 'isolated' }),
+  screenshot: () => call('act', { do: 'screenshot' }),
+  assert: async (cond) => {
+    const t = cond && cond.timeout;
+    const secs = typeof t === 'string' ? parseInt(t, 10) * (t.endsWith('m') ? 60 : 1) : t;
+    try { await call('act', Object.assign({}, cond, { do: 'wait', timeout: secs || 10 })); }
+    catch (e) { const err = new Error('assertion failed: ' + JSON.stringify(cond)); err.name = 'AssertFailed'; throw err; }
+  },
+  handoff: (opts) => call('handoff', opts || {}),
+  approve: (fields, opts) => call('approve', { fields, screenshot: opts && opts.screenshot }),
+  final: async (token, action) => { await call('final', { token }); return action(); },
 });
 globalThis.__run = async (code, flow, arg) => {
   try {
@@ -169,10 +187,25 @@ pub trait Browser {
     fn goto<'a>(&'a self, url: &'a str, timeout: Duration) -> LocalFuture<'a, Result<Value, String>>;
     /// `fetch` inside the current page's origin with its cookies, returns `{ status, headers, text }`.
     fn fetch<'a>(&'a self, method: &'a str, url: &'a str, headers: &'a Value, body: Option<&'a str>) -> LocalFuture<'a, Result<Value, String>>;
+    /// One page action, `action.do` names it: click, fill, choose, upload, wait, visible, read, eval, screenshot.
+    /// The server's Chrome and the agent's browser of the user implement the same actions.
+    fn act<'a>(&'a self, action: &'a Value) -> LocalFuture<'a, Result<Value, String>> {
+        let _ = action;
+        Box::pin(async { Err("this browser takes no page input".to_string()) })
+    }
     /// Releases what this handle opened (its tab). Runs that share a browser each take their own handle.
     fn close(&self) -> LocalFuture<'_, ()> {
         Box::pin(async {})
     }
+}
+
+/// The person a flow pauses for. The CLI asks on the terminal, an agent asks in its chat.
+pub trait Human {
+    /// Waits until the person did what `message` asks in the browser (sign in, a code, a captcha). `Err` when they
+    /// gave up or the time ran out.
+    fn handoff<'a>(&'a self, kind: &'a str, message: &'a str, timeout: Duration) -> LocalFuture<'a, Result<(), String>>;
+    /// Shows the exact values (and a screenshot, base64 PNG) and returns whether the person approved them.
+    fn approve<'a>(&'a self, fields: &'a Value, screenshot: Option<&'a str>) -> LocalFuture<'a, Result<bool, String>>;
 }
 
 /// What every run of one manifest shares: the http client, request pacing, the record rules and the browser.
@@ -219,6 +252,13 @@ pub struct Host {
     known: HashSet<String>,
     journal: Journal,
     records: RefCell<Vec<(String, Value)>>,
+    human: RefCell<Option<Rc<dyn Human>>>,
+    /// Runs live up to `ctx.final` and stops there.
+    dry_run: Cell<bool>,
+    /// The flow may evaluate code in the page's own world (`main_world: true` in its declaration).
+    main_world: Cell<bool>,
+    /// Approval tokens and whether their final step ran.
+    approvals: RefCell<std::collections::HashMap<String, bool>>,
 }
 
 impl Host {
@@ -229,7 +269,129 @@ impl Host {
     }
 
     pub fn new(shared: Rc<Shared>, known: HashSet<String>, journaling: Journaling) -> Rc<Self> {
-        Rc::new(Self { shared, known, journal: Journal::new(journaling), records: RefCell::default() })
+        Rc::new(Self {
+            shared,
+            known,
+            journal: Journal::new(journaling),
+            records: RefCell::default(),
+            human: RefCell::default(),
+            dry_run: Cell::new(false),
+            main_world: Cell::new(false),
+            approvals: RefCell::default(),
+        })
+    }
+
+    /// Who the flow pauses for. Without one, `handoff` and `approve` fail.
+    pub fn set_human(&self, human: Rc<dyn Human>) {
+        *self.human.borrow_mut() = Some(human);
+    }
+
+    pub fn set_dry_run(&self, on: bool) {
+        self.dry_run.set(on);
+    }
+
+    pub fn set_main_world(&self, allowed: bool) {
+        self.main_world.set(allowed);
+    }
+
+    fn human(&self) -> Result<Rc<dyn Human>, String> {
+        self.human.borrow().clone().ok_or_else(|| "this host has no person to ask, ctx.handoff and ctx.approve are unavailable".to_string())
+    }
+
+    /// A page action. A `fill` value written as `{{ secrets.name }}` is filled in only here, the journal keeps the
+    /// template, so a password never reaches it.
+    async fn act(&self, args: String) -> String {
+        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+        if args["do"] == "eval" && args["world"] == "main" && !self.main_world.get() {
+            return envelope_err("TypeError", "ctx.eval in the main world needs main_world: true in the flow's declaration");
+        }
+        let mut live = args.clone();
+        if let Some(v) = args["value"].as_str().filter(|v| SECRET.is_match(v)) {
+            match secret(v) {
+                Ok(filled) => live["value"] = json!(filled),
+                Err(e) => return envelope_err("AuthError", &e),
+            }
+        }
+        let raw = match self.recorded("act", &args, async {
+            match self.shared.browser() {
+                Ok(b) => match b.act(&live).await {
+                    Ok(v) => json!({ "ok": v }),
+                    Err(e) => json!({ "error": format!("{}: {e}", args["do"].as_str().unwrap_or("act")), "kind": "BrowserError" }),
+                },
+                Err(e) => json!({ "error": e, "kind": "BrowserError" }),
+            }
+        }).await {
+            Ok(raw) => raw,
+            Err(e) => return e,
+        };
+        raw.to_string()
+    }
+
+    async fn handoff(&self, args: String) -> String {
+        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+        let kind = args["kind"].as_str().unwrap_or("sign_in").to_string();
+        let message = args["message"].as_str().unwrap_or_default().to_string();
+        let timeout = Duration::from_secs(args["timeout"].as_u64().unwrap_or(600));
+        let raw = match self.recorded("handoff", &args, async {
+            match self.human() {
+                Ok(h) => match h.handoff(&kind, &message, timeout).await {
+                    Ok(()) => json!({ "ok": null }),
+                    Err(e) => json!({ "error": e, "kind": "HandoffFailed" }),
+                },
+                Err(e) => json!({ "error": e, "kind": "HandoffFailed" }),
+            }
+        }).await {
+            Ok(raw) => raw,
+            Err(e) => return e,
+        };
+        raw.to_string()
+    }
+
+    /// Shows the values, returns a token bound to them when the person approves.
+    async fn approve(&self, args: String) -> String {
+        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+        let fields = args["fields"].clone();
+        let mut shot = args["screenshot"].as_str().map(str::to_string);
+        if args["screenshot"] == Value::Bool(true) && !self.journal.is_replay()
+            && let Ok(b) = self.shared.browser()
+        {
+            shot = b.act(&json!({ "do": "screenshot" })).await.ok().and_then(|v| v.as_str().map(str::to_string));
+        }
+        // The journal keeps the approved values, not the screenshot.
+        let entry = json!({ "fields": fields });
+        let raw = match self.recorded("approve", &entry, async {
+            match self.human() {
+                Ok(h) => match h.approve(&fields, shot.as_deref()).await {
+                    Ok(true) => json!({ "ok": format!("approval-{:016x}-{:016x}", fastrand::u64(..), fastrand::u64(..)) }),
+                    Ok(false) => json!({ "error": "the person did not approve", "kind": "NotApproved" }),
+                    Err(e) => json!({ "error": e, "kind": "NotApproved" }),
+                },
+                Err(e) => json!({ "error": e, "kind": "NotApproved" }),
+            }
+        }).await {
+            Ok(raw) => raw,
+            Err(e) => return e,
+        };
+        if let Some(token) = raw["ok"].as_str() {
+            self.approvals.borrow_mut().insert(token.to_string(), false);
+        }
+        raw.to_string()
+    }
+
+    /// The gate of the one irreversible step: a token from `approve`, used once. A dry run stops here.
+    fn final_step(&self, args: String) -> String {
+        let token = serde_json::from_str::<Value>(&args).ok().and_then(|v| v["token"].as_str().map(str::to_string)).unwrap_or_default();
+        let mut approvals = self.approvals.borrow_mut();
+        match approvals.get(&token) {
+            None => return envelope_err("NotApproved", "ctx.final needs a token from ctx.approve"),
+            Some(true) => return envelope_err("NotApproved", "this approval was already used"),
+            Some(false) => {}
+        }
+        if self.dry_run.get() {
+            return envelope_err("DryRun", "dry run stopped before the final step");
+        }
+        approvals.insert(token, true);
+        envelope_ok(Value::Null)
     }
 
     /// Answers a host call from the journal in replay, else runs it live and records it.
@@ -529,6 +691,14 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
             raw.set("goto", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.goto(args).await } }))?)?;
             let hh = h.clone();
             raw.set("page_fetch", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.page_fetch(args).await } }))?)?;
+            let hh = h.clone();
+            raw.set("act", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.act(args).await } }))?)?;
+            let hh = h.clone();
+            raw.set("handoff", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.handoff(args).await } }))?)?;
+            let hh = h.clone();
+            raw.set("approve", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.approve(args).await } }))?)?;
+            let hh = h.clone();
+            raw.set("final", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.final_step(args) } }))?)?;
             let hh = h.clone();
             raw.set("emit", Function::new(ctx.clone(), move |args: String| hh.emit(args))?)?;
             raw.set("log", Function::new(ctx.clone(), |args: String| { eprintln!("flow: {}", serde_json::from_str::<String>(&args).unwrap_or(args)); envelope_ok(Value::Null) })?)?;

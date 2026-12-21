@@ -7,12 +7,14 @@
 mod detect;
 
 use anyhow::{Context, Result};
-use chromey::cdp::browser_protocol::input::{DispatchMouseEventParams, DispatchMouseEventType, MouseButton};
-use chromey::cdp::browser_protocol::page::CreateIsolatedWorldParams;
+use chromey::cdp::browser_protocol::dom::{GetDocumentParams, QuerySelectorParams, SetFileInputFilesParams};
+use chromey::cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyEventType, DispatchMouseEventParams, DispatchMouseEventType, MouseButton};
+use chromey::cdp::browser_protocol::page::{CaptureScreenshotFormat, CaptureScreenshotParams, CreateIsolatedWorldParams};
 use chromey::cdp::browser_protocol::target::{CloseTargetParams, CreateTargetParams};
 use chromey::cdp::js_protocol::runtime::EvaluateParams;
 use futures::StreamExt;
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -250,6 +252,96 @@ impl Tab {
         iso_eval_async(&self.page, &expression).await
     }
 
+    /// One input or read on the current page, `action.do` names it. Targets are a CSS selector, `text=` plus
+    /// visible text, or a ranked list of both, the first visible match wins. Input goes in as real mouse and key
+    /// events, reads and DOM changes through an isolated world.
+    pub async fn act(&self, action: &Value) -> std::result::Result<Value, String> {
+        let page = &self.page;
+        let target = &action["target"];
+        match action["do"].as_str().unwrap_or_default() {
+            "click" => {
+                let at = self.locate(target, false).await?;
+                click(page, at.0, at.1).await;
+                settle().await;
+                Ok(Value::Null)
+            }
+            "fill" => {
+                let at = self.locate(target, true).await?;
+                click(page, at.0, at.1).await;
+                // `locate` with `select` selected the old value, Backspace removes it like a person would.
+                key(page, "Backspace", "Backspace", 8, None).await;
+                for c in action["value"].as_str().unwrap_or_default().chars() {
+                    let text = c.to_string();
+                    key(page, &text, "", 0, Some(&text)).await;
+                    tokio::time::sleep(Duration::from_millis(25 + fastrand::u64(0..45))).await;
+                }
+                Ok(Value::Null)
+            }
+            "choose" => {
+                let expression = format!("(() => {{ {LOCATE}; return (() => {{ const el = locate({target}, false); if (!el) return {{ error: 'no element' }}; if (el.tagName !== 'SELECT') return {{ error: 'not a select' }}; const want = {value}; const o = [...el.options].find((o) => o.value === want) || [...el.options].find((o) => o.textContent.trim() === want); if (!o) return {{ error: 'no option ' + want }}; el.value = o.value; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return {{ ok: o.textContent.trim() }}; }})(); }})()", target = target, value = action["value"]);
+                answer(iso_eval(page, &expression).await)
+            }
+            "upload" => {
+                let css = target.as_str().ok_or("upload needs one CSS selector")?;
+                let files: Vec<String> = action["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                let root = page.execute(GetDocumentParams::default()).await.map_err(|e| e.to_string())?.result.root.node_id;
+                let node = page.execute(QuerySelectorParams::new(root, css)).await.map_err(|e| e.to_string())?.result.node_id;
+                let mut set = SetFileInputFilesParams::new(files);
+                set.node_id = Some(node);
+                page.execute(set).await.map_err(|e| format!("upload: {e}"))?;
+                Ok(Value::Null)
+            }
+            "visible" => Ok(json!(self.locate(target, false).await.is_ok())),
+            "wait" => {
+                let timeout = Duration::from_secs(action["timeout"].as_u64().unwrap_or(20));
+                let expression = format!("(() => {{ {LOCATE}; return (() => {{ const w = {w}; if (w.css && !locate(w.css, false)) return false; if (w.text && ![].concat(w.text).some((t) => document.body.innerText.includes(t))) return false; if (w.url && ![].concat(w.url).some((u) => location.href.includes(u))) return false; if (w.gone && locate(w.gone, false)) return false; return true; }})(); }})()", w = action);
+                let started = Instant::now();
+                if let Some(ms) = action["ms"].as_u64() {
+                    tokio::time::sleep(Duration::from_millis(ms.min(60_000))).await;
+                }
+                while started.elapsed() < timeout {
+                    if iso_eval(page, &expression).await == Value::Bool(true) {
+                        return Ok(Value::Null);
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(format!("waited {}s for {}", timeout.as_secs(), action))
+            }
+            "read" => {
+                let read = iso_eval(page, "({ url: location.href, title: document.title, html: document.documentElement ? document.documentElement.outerHTML : '' })").await;
+                Ok(read)
+            }
+            "eval" => {
+                let code = action["code"].as_str().unwrap_or_default();
+                if action["world"].as_str() == Some("main") {
+                    if detect::read(page).await.challenge {
+                        return Err("main world access is refused while a bot challenge is on the page".into());
+                    }
+                    let eval = EvaluateParams::builder().expression(code).return_by_value(true).await_promise(true).build().map_err(|e| e.to_string())?;
+                    return Ok(page.execute(eval).await.map_err(|e| e.to_string())?.result.result.value.clone().unwrap_or(Value::Null));
+                }
+                Ok(iso_eval_async(page, code).await)
+            }
+            "screenshot" => {
+                let shot = CaptureScreenshotParams::builder().format(CaptureScreenshotFormat::Png).build();
+                let data = page.execute(shot).await.map_err(|e| e.to_string())?.result.data.clone();
+                Ok(json!(AsRef::<str>::as_ref(&data)))
+            }
+            other => Err(format!("unknown page action {other:?}")),
+        }
+    }
+
+    /// Scrolls the first visible match into the middle of the window and returns its center. `select` also focuses
+    /// it and selects its text, for typing over a value.
+    async fn locate(&self, target: &Value, select: bool) -> std::result::Result<(f64, f64), String> {
+        let expression = format!("(() => {{ {LOCATE}; return (() => {{ const el = locate({target}, {select}); if (!el) return null; const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})(); }})()");
+        let at = iso_eval(&self.page, &expression).await;
+        match (at[0].as_f64(), at[1].as_f64()) {
+            (Some(x), Some(y)) => Ok((x, y)),
+            _ => Err(format!("no visible element for {target}")),
+        }
+    }
+
     pub async fn close(self) {
         // Page.close runs the page's unload hooks and is ignored by some sites, Target.closeTarget removes the tab.
         let _ = self.page.execute(CloseTargetParams::new(self.page.target_id().clone())).await;
@@ -296,6 +388,41 @@ pub async fn click(page: &chromey::Page, x: f64, y: f64) {
             let _ = page.execute(e).await;
         }
         tokio::time::sleep(Duration::from_millis(pause)).await;
+    }
+}
+
+/// The target finder every action shares, evaluated in an isolated world.
+const LOCATE: &str = r#"const shown = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+const byText = (text) => { const want = text.trim().toLowerCase(); const all = [...document.querySelectorAll('a, button, label, summary, option, li, [role], input[type=submit], input[type=button], span, div, p, h1, h2, h3')].filter(shown); const label = (el) => (el.value && el.tagName === 'INPUT' ? el.value : el.innerText || '').trim().toLowerCase(); return all.find((el) => label(el) === want) || all.filter((el) => label(el).includes(want)).sort((a, b) => label(a).length - label(b).length)[0]; };
+const locate = (target, select) => { for (const t of [].concat(target)) { const el = typeof t !== 'string' ? null : t.startsWith('text=') ? byText(t.slice(5)) : [...document.querySelectorAll(t)].find(shown); if (el) { el.scrollIntoView({ block: 'center', inline: 'center' }); if (select) { el.focus(); if (el.select) el.select(); } return el; } } return null; }"#;
+
+/// An action's isolated world answer, `{ error }` or `{ ok }`.
+fn answer(v: Value) -> std::result::Result<Value, String> {
+    match v.get("error").and_then(Value::as_str) {
+        Some(e) => Err(e.to_string()),
+        None => Ok(v.get("ok").cloned().unwrap_or(Value::Null)),
+    }
+}
+
+/// A page needs a moment after a click to react, navigate or open what was clicked.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(400 + fastrand::u64(0..300))).await;
+}
+
+/// One key press as a keyboard reports it. With `text` it types that character.
+async fn key(page: &chromey::Page, key: &str, code: &str, vk: i64, text: Option<&str>) {
+    let ev = |t: DispatchKeyEventType| {
+        let down = t == DispatchKeyEventType::KeyDown;
+        let mut b = DispatchKeyEventParams::builder().r#type(t).key(key).code(code).windows_virtual_key_code(vk);
+        if let Some(text) = text.filter(|_| down) {
+            b = b.text(text).unmodified_text(text);
+        }
+        b.build()
+    };
+    for t in [DispatchKeyEventType::KeyDown, DispatchKeyEventType::KeyUp] {
+        if let Ok(e) = ev(t) {
+            let _ = page.execute(e).await;
+        }
     }
 }
 

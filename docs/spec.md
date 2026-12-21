@@ -101,17 +101,17 @@ Requests (done)
 - `http(request, rules?)`. Request fields: `method`, `url` (relative to `urls.home`), `headers`, `query`, `json`, `form`, `body`, `auth` (a manifest auth block, its secrets never reach the journal), `decode` (`json`, `xml`, `rss`, `html`, `text`). Returns `{ status, headers, text, json?, xml? }`, XML as a JSON tree (attributes as `@name`, text next to children as `#text`, repeated children as arrays). Rules: `gone: [404, 410]` ends the run as gone, `ignore: [...]` returns those statuses, `retry` and `rate_limited` retry with backoff, 429 is always treated as rate limited (honouring `retry-after`). Any other status of 400 or more fails the run. Network errors are retried. Responses are decoded by their declared charset.
 - `page_fetch(request, rules?)`. The same request and rules, sent with `fetch` from inside the browser tab's current origin (isolated world), so the page's cookies, clearance and CSRF apply. Needs a `goto` on that site first.
 
-Browser (done: `goto`, `page_fetch`. Planned: everything else in this list)
+Browser (done)
 
 - `goto(url, { timeout })` opens the page in the app's browser and returns `{ url, title, html, gate }`. With the `chrome` feature that is a real Chrome on an X display, one tab shared by all runs of a manifest, which waits out Cloudflare and Akamai interstitials and clicks the Turnstile checkbox like a person. It reads pages only through an isolated world, so page scripts cannot observe the reads. A challenge it cannot pass fails the run as `Blocked`.
-- Planned: `click(target)`, `fill(target, value, { secret })`, `choose(target, value)`, `upload(target, file)`, `scroll(target)`, `wait({ css, url, text, ms, timeout })`, `visible(target)`, all with real input events. A target is one selector or a ranked list, `text=` selects by visible text.
-- Planned: `eval({ code, world: "isolated" | "main" })`, `cookies()`, `storage(kind, key)`. Main world access is refused while a bot challenge is on the page.
+- `click(target)`, `fill(target, value)`, `choose(target, value)` (a `<select>` by option value or text), `upload(target, files)`, `wait({ css, text, url, gone, ms, timeout })`, `visible(target)`, `page()` (the current `{ url, title, html }`) and `screenshot()` (base64 PNG). Clicks and typing are real mouse and key events, reads go through an isolated world. A target is one selector, `text=` plus visible text, or a ranked list of both, the first visible match wins. A `fill` value written as `{{ secrets.name }}` comes from `SITEDRIVER_SECRET_NAME` and the journal keeps the template.
+- `eval(code, { world: "isolated" | "main" })`. The main world needs `main_world: true` in the flow's declaration and is refused while a bot challenge is on the page. Planned: `cookies()`, `storage(kind, key)`.
 
-Human and safety (planned)
+Human and safety (done)
 
-- `handoff({ kind: "sign_in" | "password" | "otp" | "captcha" | "consent", message, timeout })` pauses for a person.
-- `approve(fields, { screenshot })` shows the exact values and returns a token bound to their hash. `final(token, action)` runs the irreversible step only with a matching unused token, a dry run stops there and records the payload.
-- `assert({ status, css, text, url, severity, timeout })`.
+- `handoff({ kind: "sign_in" | "password" | "otp" | "captcha" | "consent", message, timeout })` pauses for a person (the app's `Human`, the CLI asks on the terminal).
+- `approve(fields, { screenshot: true })` shows the exact values with a screenshot and returns a token. `final(token, action)` runs the irreversible step only with an unused token from `approve`, once. `--dry-run` stops there, the approved values are in the journal. The flow author puts the irreversible click inside `final`.
+- `assert({ css, text, url, gone, timeout })` fails the run as `AssertFailed` when the page does not get there in time (`timeout` in seconds or `"30s"`).
 
 Records (done)
 
@@ -143,7 +143,7 @@ Pure helpers (done)
 Every `ctx` call with an effect appends an entry `{ seq, call, args, result, ms }`. A journal file is `{ flow, arg, entries }`, so it replays alone.
 
 - **Replay** (done) runs the flow against a journal without network or browser. Each call must match the next entry including its arguments, a call with no entry is refused. Emitted records are compared too, as stored after the app's `Records` rules, so a parser change that alters output fails the replay while a cleanup that only drops coercions the rules already do passes.
-- **Dry run** (planned) runs live and stops at `final`.
+- **Dry run** (`--dry-run`) runs live and stops at `final`.
 - **Health checks** (planned) run the manifest's `health` flows on a schedule, retry only network errors, and tell flaky from broken.
 
 ## Embedding

@@ -53,6 +53,9 @@ pub struct RunOptions {
     /// Replay this journal offline instead of running live.
     #[arg(long)]
     pub replay: Option<PathBuf>,
+    /// Run live up to the flow's final step and stop there, the approved values are in the journal.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -135,7 +138,7 @@ impl Site {
 
 /// Runs a flow once per tenant (or once with the inputs, or as a replay), writes records as NDJSON and journals.
 pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Option<Rc<dyn Browser>>) -> Result<Summary> {
-    let RunOptions { site, flow, tenants, limit, input, known, out, journal: journal_dir, replay } = opts.clone();
+    let RunOptions { site, flow, tenants, limit, input, known, out, journal: journal_dir, replay, dry_run } = opts.clone();
     let recorded: Option<JournalFile> = match &replay {
         Some(p) => Some(serde_json::from_str(&std::fs::read_to_string(p).with_context(|| p.display().to_string())?)?),
         None => None,
@@ -171,13 +174,20 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
             (None, Some(_)) => Journaling::Record,
             (None, None) => Journaling::Off,
         };
-        let outcome = spec.run(&shared, arg, known_ids.remove(scope).unwrap_or_default(), journaling).await?;
+        let host = Host::new(shared.clone(), known_ids.remove(scope).unwrap_or_default(), journaling);
+        host.set_dry_run(dry_run);
+        host.set_main_world(spec.manifest.flows.get(&spec.flow).is_some_and(|f| f.main_world));
+        if recorded.is_none() {
+            host.set_human(Rc::new(Terminal));
+        }
+        let outcome = spec.run_on(host, arg).await?;
         for (kind, record) in &outcome.records {
             writeln!(sink, "{}", json!({ "scope": scope, "type": kind, "record": record }))?;
         }
         records += outcome.records.len();
         match &outcome.result {
             Err(f) if f.is_gone() => gone += 1,
+            Err(f) if f.kind == "DryRun" => eprintln!("{scope}: dry run stopped before the final step"),
             Err(f) => {
                 failed += 1;
                 eprintln!("{scope}: {} {}", f.kind, f.message);
@@ -199,6 +209,69 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
     }
     eprintln!("{} runs, {records} records, {gone} gone, {failed} failed, {:.1}s", args.len(), started.elapsed().as_secs_f32());
     Ok(Summary { runs: args.len(), records, gone, failed })
+}
+
+/// The person at the terminal: handoffs wait for Enter, approvals print the values and ask.
+struct Terminal;
+
+impl Terminal {
+    async fn line(prompt: String, timeout: std::time::Duration) -> Result<String, String> {
+        eprint!("{prompt}");
+        let read = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).map(|_| line)
+        });
+        match tokio::time::timeout(timeout, read).await {
+            Ok(Ok(Ok(line))) => Ok(line.trim().to_string()),
+            Ok(_) => Err("no answer on the terminal".into()),
+            Err(_) => Err(format!("no answer within {}s", timeout.as_secs())),
+        }
+    }
+}
+
+impl runtime::Human for Terminal {
+    fn handoff<'a>(&'a self, kind: &'a str, message: &'a str, timeout: std::time::Duration) -> runtime::LocalFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            Self::line(format!("\n[{kind}] {message}\nPress Enter when done: "), timeout).await.map(|_| ())
+        })
+    }
+
+    fn approve<'a>(&'a self, fields: &'a Value, screenshot: Option<&'a str>) -> runtime::LocalFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            eprintln!("\nApprove these values:\n{}", serde_json::to_string_pretty(fields).unwrap_or_default());
+            if let Some(png) = screenshot.and_then(|s| base64_decode(s)) {
+                let path = std::env::temp_dir().join(format!("sitedriver-approve-{}.png", std::process::id()));
+                if std::fs::write(&path, png).is_ok() {
+                    eprintln!("Screenshot: {}", path.display());
+                }
+            }
+            let answer = Self::line("Approve? [y/N] ".into(), std::time::Duration::from_secs(900)).await?;
+            Ok(matches!(answer.as_str(), "y" | "Y" | "yes"))
+        })
+    }
+}
+
+/// Standard base64, for the approval screenshot.
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let table = |c: u8| -> Option<u8> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    };
+    let clean: Vec<u8> = s.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks(4) {
+        let v: Vec<u8> = chunk.iter().map(|c| table(*c)).collect::<Option<_>>()?;
+        let n = v.iter().fold(0u32, |acc, x| (acc << 6) | u32::from(*x)) << (6 * (4 - v.len()));
+        let bytes = n.to_be_bytes();
+        out.extend_from_slice(&bytes[1..v.len()]);
+    }
+    Some(out)
 }
 
 fn sanitize(s: &str) -> String {

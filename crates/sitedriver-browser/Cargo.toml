@@ -13,6 +13,7 @@ description = "Real Chrome for sitedriver flows, with a general challenge pass a
 [dependencies]
 anyhow.workspace = true
 chromey.workspace = true
+fastrand.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
