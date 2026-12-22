@@ -15,7 +15,7 @@
       const el = typeof t !== 'string' ? null : t.startsWith('text=') ? byText(t.slice(5)) : [...document.querySelectorAll(t)].find(shown);
       if (!el) continue;
       el.scrollIntoView({ block: 'center', inline: 'center' });
-      if (select) { el.focus(); if (el.select) el.select(); }
+      if (select) { el.focus(); if (el.select) el.select(); else if (el.isContentEditable) getSelection().selectAllChildren(el); }
       return el;
     }
     return null;
@@ -27,6 +27,16 @@
       if (!el) return null;
       const r = el.getBoundingClientRect();
       return [r.left + r.width / 2, r.top + r.height / 2];
+    },
+    // Fields with a picker take a value only as a whole. The others are typed, `lines` marks those with line breaks.
+    place: (target, value) => {
+      const el = locate(target);
+      if (!el) return 'none';
+      if (el.tagName !== 'INPUT' || !['date', 'month', 'week', 'time', 'datetime-local', 'range', 'color'].includes(el.type)) return el.tagName === 'TEXTAREA' || el.isContentEditable ? 'lines' : 'line';
+      el.value = value;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return el.value === value ? 'set' : 'a ' + el.type + ' field does not take ' + value;
     },
     choose: (target, want) => {
       const el = locate(target);

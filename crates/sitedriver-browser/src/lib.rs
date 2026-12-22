@@ -244,15 +244,26 @@ impl Tab {
                 Ok(Value::Null)
             }
             "fill" => {
+                let value = action["value"].as_str().unwrap_or_default();
+                let lines = match script(page, &format!("place({target}, {})", json!(value))).await.as_str() {
+                    Some("set") => return Ok(Value::Null),
+                    Some("lines") => true,
+                    Some("line" | "none") | None => false,
+                    Some(why) => return Err(why.to_string()),
+                };
                 let at = self.locate(target, false).await?;
                 page.move_mouse_smooth(at).await.map_err(|e| e.to_string())?;
                 click(page, at).await;
                 // Selected only now, the click would undo it. Backspace removes the old value like a person would.
                 self.locate(target, true).await?;
                 key(page, "Backspace", "Backspace", 8, None).await;
-                for c in action["value"].as_str().unwrap_or_default().chars() {
-                    let text = c.to_string();
-                    key(page, &text, "", 0, Some(&text)).await;
+                for c in value.replace("\r\n", "\n").chars() {
+                    match c {
+                        '\n' if lines => key(page, "Enter", "Enter", 13, Some("\r")).await,
+                        // Enter in a one line field submits the form.
+                        '\n' | '\r' => key(page, " ", "", 0, Some(" ")).await,
+                        c => key(page, &c.to_string(), "", 0, Some(&c.to_string())).await,
+                    }
                     // People type in bursts: short gaps, a longer one after a word now and then.
                     let pause = if c == ' ' && fastrand::u8(0..4) == 0 { 180 + fastrand::u64(0..260) } else { 35 + fastrand::u64(0..90) };
                     tokio::time::sleep(Duration::from_millis(pause)).await;
