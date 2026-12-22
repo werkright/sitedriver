@@ -34,6 +34,8 @@ pub fn currency_code(raw: &str) -> Option<String> {
         "r$" => "BRL",
         "chf" | "fr." | "sfr" | "swiss franc" | "swiss francs" | "franken" => "CHF",
         "zł" | "zloty" => "PLN",
+        "kč" => "CZK",
+        "ft" => "HUF",
         "kr" | "sek" => "SEK",
         other => return keshvar::CurrencyCode::try_from(other).ok().map(|c| c.to_string()),
     };
