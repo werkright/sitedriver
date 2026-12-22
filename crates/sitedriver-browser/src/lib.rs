@@ -278,8 +278,8 @@ impl Tab {
                 for c in value.replace("\r\n", "\n").chars() {
                     match c {
                         '\n' if lines => key(page, "Enter", "Enter", 13, Some("\r")).await,
-                        // Enter in a one line field submits the form.
-                        '\n' | '\r' => key(page, " ", "", 0, Some(" ")).await,
+                        // As keys these leave the field, and Enter in a one line field submits the form.
+                        c if c.is_control() => key(page, " ", "", 0, Some(" ")).await,
                         c => key(page, &c.to_string(), "", 0, Some(&c.to_string())).await,
                     }
                     // People type in bursts: short gaps, a longer one after a word now and then.
