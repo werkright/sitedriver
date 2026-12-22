@@ -7,14 +7,14 @@
 mod detect;
 
 use anyhow::{Context, Result};
-use chromey::cdp::browser_protocol::dom::{GetDocumentParams, QuerySelectorParams, SetFileInputFilesParams};
+use chromey::cdp::browser_protocol::dom::SetFileInputFilesParams;
 use chromey::cdp::browser_protocol::emulation::SetFocusEmulationEnabledParams;
 use chromey::cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyEventType, DispatchMouseEventParams, DispatchMouseEventType, MouseButton};
 use chromey::cdp::browser_protocol::page::{
     CaptureScreenshotFormat, CaptureScreenshotParams, CreateIsolatedWorldParams, DialogType, EventJavascriptDialogOpening, HandleJavaScriptDialogParams,
 };
 use chromey::cdp::browser_protocol::target::{CloseTargetParams, CreateTargetParams};
-use chromey::cdp::js_protocol::runtime::EvaluateParams;
+use chromey::cdp::js_protocol::runtime::{EvaluateParams, RemoteObjectId};
 use chromey::detection::{DetectionOptions, default_executable};
 use chromey::layout::Point;
 use futures::StreamExt;
@@ -298,10 +298,9 @@ impl Tab {
             "upload" => {
                 let css = target.as_str().ok_or("upload needs one CSS selector")?;
                 let files: Vec<String> = action["files"].as_array().map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                let root = page.execute(GetDocumentParams::default()).await.map_err(|e| e.to_string())?.result.root.node_id;
-                let node = page.execute(QuerySelectorParams::new(root, css)).await.map_err(|e| e.to_string())?.result.node_id;
+                let input = iso_object(page, &format!("{}.first({})", PAGE.trim_end(), json!(css))).await.ok_or_else(|| format!("no element for {css}"))?;
                 let mut set = SetFileInputFilesParams::new(files);
-                set.node_id = Some(node);
+                set.object_id = Some(input);
                 page.execute(set).await.map_err(|e| format!("upload: {e}"))?;
                 Ok(Value::Null)
             }
@@ -374,6 +373,14 @@ pub async fn iso_eval(page: &chromey::Page, expression: &str) -> Value {
         page.execute(eval).await.ok()?.result.result.value.clone()
     };
     read.await.unwrap_or(Value::Null)
+}
+
+/// The element an expression finds, as a handle for the DOM commands.
+async fn iso_object(page: &chromey::Page, expression: &str) -> Option<RemoteObjectId> {
+    let world = CreateIsolatedWorldParams::builder().frame_id(page.mainframe().await.ok()??).world_name("w").grant_univeral_access(true).build().ok()?;
+    let world = page.execute(world).await.ok()?.execution_context_id;
+    let eval = EvaluateParams::builder().expression(expression).context_id(world).build().ok()?;
+    page.execute(eval).await.ok()?.result.result.object_id.clone()
 }
 
 /// A left click as a real mouse reports it: move, press with `buttons: 1`, release with `buttons: 0`.

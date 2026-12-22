@@ -10,9 +10,12 @@
     const all = [...document.querySelectorAll('a, button, label, summary, option, li, [role], input[type=submit], input[type=button], span, div, p, h1, h2, h3')].filter(shown);
     return all.find((el) => label(el) === want) || all.filter((el) => label(el).includes(want)).sort((a, b) => label(a).length - label(b).length)[0];
   };
+  // `a >>> b` finds b anywhere below a, also through open shadow roots.
+  const deep = (root, css) => [...root.querySelectorAll(css), ...[root, ...root.querySelectorAll('*')].flatMap((el) => (el.shadowRoot ? deep(el.shadowRoot, css) : []))];
+  const all = (css) => css.split('>>>').reduce((roots, part, i) => roots.flatMap((root) => (i ? deep(root, part) : [...root.querySelectorAll(part)])), [document]);
   const locate = (target, select) => {
     for (const t of [].concat(target)) {
-      const el = typeof t !== 'string' ? null : t.startsWith('text=') ? byText(t.slice(5)) : [...document.querySelectorAll(t)].find(shown);
+      const el = typeof t !== 'string' ? null : t.startsWith('text=') ? byText(t.slice(5)) : all(t).find(shown);
       if (!el) continue;
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       if (select) { el.focus(); if (el.select) el.select(); else if (el.isContentEditable) getSelection().selectAllChildren(el); }
@@ -21,6 +24,7 @@
     return null;
   };
   return {
+    first: (css) => all(css)[0],
     read: () => ({ url: location.href, title: document.title, html: document.documentElement ? document.documentElement.outerHTML : '' }),
     center: (target, select) => {
       const el = locate(target, select);
