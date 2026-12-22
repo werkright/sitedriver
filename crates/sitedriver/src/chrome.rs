@@ -7,22 +7,34 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+pub use sitedriver_browser::Config;
+
 /// Chrome keeps memory of every page a tab showed, so a long run moves to a fresh tab this often. Cookies live in
 /// the profile, a signed in session carries over.
 const PAGES_PER_TAB: u32 = 50;
 
 #[derive(Default)]
 pub struct Chrome {
+    /// None reads the `SITEDRIVER_*` variables on the first browser call.
+    config: Option<Config>,
     tab: RefCell<Option<Rc<(sitedriver_browser::Browser, sitedriver_browser::Tab)>>>,
     pages: Cell<u32>,
 }
 
 impl Chrome {
+    /// A Chrome with settings the embedding app chose, for example a profile of its own on the person's screen.
+    pub fn new(config: Config) -> Self {
+        Self { config: Some(config), ..Self::default() }
+    }
+
     async fn tab(&self) -> Result<Rc<(sitedriver_browser::Browser, sitedriver_browser::Tab)>, String> {
         if let Some(t) = self.tab.borrow().clone() {
             return Ok(t);
         }
-        let cfg = sitedriver_browser::Config::from_env().map_err(|e| format!("{e:#}"))?;
+        let cfg = match &self.config {
+            Some(c) => c.clone(),
+            None => Config::from_env().map_err(|e| format!("{e:#}"))?,
+        };
         let browser = sitedriver_browser::Browser::launch(&cfg).await.map_err(|e| format!("launch: {e:#}"))?;
         let tab = browser.tab().await.map_err(|e| format!("tab: {e:#}"))?;
         let t = Rc::new((browser, tab));
