@@ -74,8 +74,7 @@ impl Browser for Chrome {
                 && let Ok((browser, tab)) = Rc::try_unwrap(t)
             {
                 tab.close().await;
-                // A launched Chrome ends with its process anyway, a shared one over CDP must keep running.
-                browser.disconnect();
+                browser.close().await;
             }
         })
     }

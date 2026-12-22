@@ -99,6 +99,8 @@ pub struct Visit {
 pub struct Browser {
     inner: chromey::Browser,
     handler: tokio::task::JoinHandle<()>,
+    /// Started by `launch`, not somebody else's browser reached over CDP.
+    launched: bool,
 }
 
 /// Flags of a normal Chrome. chromey's defaults add `--enable-automation`, `--disable-ipc-flooding-protection` and
@@ -145,13 +147,13 @@ impl Browser {
             b = b.port(port);
         }
         let (inner, handler) = chromey::Browser::launch(b.build().map_err(anyhow::Error::msg)?).await.context("launch chrome")?;
-        Ok(Self::driven(inner, handler))
+        Ok(Self::driven(inner, handler, true))
     }
 
     /// chromey answers nothing until something polls its handler.
-    fn driven(inner: chromey::Browser, handler: chromey::Handler) -> Self {
+    fn driven(inner: chromey::Browser, handler: chromey::Handler, launched: bool) -> Self {
         let handler = tokio::spawn(handler.take_while(|ev| std::future::ready(ev.is_ok())).for_each(|_| std::future::ready(())));
-        Self { inner, handler }
+        Self { inner, handler, launched }
     }
 
     /// Chrome answers DevTools only for an IP or localhost in the Host header, so the host is resolved to an IP.
@@ -162,7 +164,7 @@ impl Browser {
         let port = parsed.port_or_known_default().unwrap_or(9222);
         let addr = tokio::net::lookup_host((host, port)).await?.next().with_context(|| format!("cannot resolve {host}"))?;
         let (inner, handler) = chromey::Browser::connect(format!("http://{addr}")).await.context("connect to the browser")?;
-        Ok(Self::driven(inner, handler))
+        Ok(Self::driven(inner, handler, false))
     }
 
     /// One tab for a flow run. It stays open between calls, so cookies and a passed challenge carry over.
@@ -176,15 +178,13 @@ impl Browser {
         Ok(Tab { page })
     }
 
-    /// Ends this connection and leaves the browser running, for browsers reached with `SITEDRIVER_CDP_URL`.
-    pub fn disconnect(self) {
+    /// Quits a Chrome `launch` started and waits for it, killed it would lose the cookies of its last half minute and
+    /// with them a sign in. A browser reached with `SITEDRIVER_CDP_URL` keeps running, only the connection ends.
+    pub async fn close(mut self) {
+        if self.launched && self.inner.close().await.is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), self.inner.wait()).await;
+        }
         self.handler.abort();
-    }
-
-    pub async fn close(self) -> Result<()> {
-        self.inner.close().await?;
-        let _ = self.handler.await;
-        Ok(())
     }
 }
 
