@@ -73,20 +73,62 @@ fn text_of(el: scraper::ElementRef, out: &mut String) {
 }
 
 /// Html to Markdown (htmd, CommonMark): links become their text, the job page shows no outbound links from ad text.
+/// Tables read as lines, a page without the table extension would show their pipes.
 pub fn markdown(input: &str) -> String {
-    let once = text(input);
-    let source = if ENCODED.is_match(&once) { once } else { input.to_string() };
-    MARKDOWN.convert(&source).unwrap_or_default().trim().to_string()
+    let encoded = ENCODED.is_match(&text(input));
+    let markup = if encoded { decode(input) } else { input.to_string() };
+    // Feeds mix plain text into markup, a line break between two words is meant as one.
+    let markup = BREAK.replace_all(&markup, |c: &regex::Captures| if c.get(1).is_some() { c[0].to_string() } else { "<br>".repeat(c[0].matches('\n').count()) });
+    tidy(&MARKDOWN.convert(markup.as_ref()).unwrap_or_default())
 }
 
+/// A tag, a block's with the space around it, or else a line break in the text.
+static BREAK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(\s*</?(?i:{}|t[dh]|thead|tbody|br)\b[^>]*>\s*|<[^>]*>)|\s*\n\s*", BLOCKS.join("|"))).unwrap());
+
+/// One level of entities read, the tags stay: a textarea holds text only.
+fn decode(input: &str) -> String {
+    scraper::Html::parse_fragment(&format!("<textarea>{input}</textarea>")).root_element().text().collect()
+}
+
+/// Every run of whitespace one space, no blank line between list items, no marks without text. htmd escapes whatever
+/// could be markup somewhere, readers of the plain text would see those backslashes.
+fn tidy(raw: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut blank = false;
+    for line in raw.lines() {
+        let body = ESCAPED.replace_all(&line.split_whitespace().collect::<Vec<_>>().join(" "), "$1").into_owned();
+        if body.trim_matches(['#', '-', '*', ' ']).is_empty() {
+            blank = true;
+            continue;
+        }
+        if blank && out.last().is_some_and(|last| !(ITEM.is_match(last) && ITEM.is_match(&body))) {
+            out.push(String::new());
+        }
+        // A single space comes from the source, a list item's text is indented by two or more.
+        let indent = Some(line.len() - line.trim_start_matches(' ').len()).filter(|n| *n > 1).unwrap_or(0);
+        out.push(format!("{:indent$}{body}", ""));
+        blank = false;
+    }
+    out.join("\n")
+}
+
+static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([[:punct:]])").unwrap());
+static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ *(?:-|\d+\.) ").unwrap());
+
 static MARKDOWN: LazyLock<htmd::HtmlToMarkdown> = LazyLock::new(|| {
-    use htmd::options::{BulletListMarker, HeadingStyle, Options};
+    use htmd::element_handler::{Element, Handlers};
+    use htmd::options::{BulletListMarker, Options};
+    let inside = |h: &dyn Handlers, e: &Element| h.walk_children_content(e.node, e.context);
     htmd::HtmlToMarkdown::builder()
         .skip_tags(vec!["script", "style", "template", "img", "iframe", "svg"])
-        .options(Options { heading_style: HeadingStyle::Atx, bullet_list_marker: BulletListMarker::Dash, ul_bullet_spacing: 1, ol_number_spacing: 1, ..Default::default() })
-        .add_handler(vec!["a"], |h: &dyn htmd::element_handler::Handlers, e: &htmd::element_handler::Element| {
-            Some(h.walk_children_content(e.node, e.context).into())
-        })
+        .options(Options { bullet_list_marker: BulletListMarker::Dash, ul_bullet_spacing: 1, ol_number_spacing: 1, ..Default::default() })
+        // htmd's own span drops the line breaks at its ends.
+        .add_handler(vec!["a", "span", "thead", "tbody", "tfoot"], move |h: &dyn Handlers, e: &Element| Some(inside(h, e).into()))
+        .add_handler(vec!["table", "tr"], move |h: &dyn Handlers, e: &Element| Some(format!("\n\n{}\n\n", inside(h, e)).into()))
+        .add_handler(vec!["td", "th"], move |h: &dyn Handlers, e: &Element| Some(format!("{} ", inside(h, e)).into()))
+        // Text of a list outside its items starts a new line.
+        .add_handler(vec!["li"], |h: &dyn Handlers, e: &Element| h.fallback(e).map(|r| format!("{}\n", r.content).into()))
         .build()
 });
 
