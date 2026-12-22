@@ -3,12 +3,14 @@
 //! effect is journaled; in replay the journal answers instead of the network and the clock.
 
 use crate::helpers::{dates, pay, place, text};
+
 mod body;
-use body::{BodyError, MAX_RESPONSE, read_capped};
+use body::{MAX_RESPONSE, read_capped};
 use crate::journal::{Entry, Journal, Journaling};
 use crate::spec::{Decode, Request, Rules};
 use rquickjs::prelude::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Function, Object, Promise};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -51,8 +53,30 @@ pub struct Failure {
 }
 
 impl Failure {
+    pub fn new(kind: &str, message: impl std::fmt::Display) -> Self {
+        Self { kind: kind.into(), message: message.to_string() }
+    }
+
     pub fn is_gone(&self) -> bool {
         self.kind == "Gone"
+    }
+}
+
+/// What a host call gives the flow, a value or the error it throws. The journal and the sandbox hold it as
+/// `{ "ok": value }` or `{ "error": message, "kind": name }`.
+type Answer = Result<Value, Failure>;
+
+fn envelope(answer: &Answer) -> Value {
+    match answer {
+        Ok(v) => json!({ "ok": v }),
+        Err(f) => json!({ "error": f.message, "kind": f.kind }),
+    }
+}
+
+fn opened(envelope: &Value) -> Answer {
+    match envelope["error"].as_str() {
+        Some(message) => Err(Failure::new(envelope["kind"].as_str().unwrap_or("Error"), message)),
+        None => Ok(envelope["ok"].clone()),
     }
 }
 
@@ -137,21 +161,21 @@ pub struct Shared {
 
 impl Shared {
     /// Adds a named auth block to a request. Secrets come from `SITEDRIVER_SECRET_<NAME>`, never from the spec.
-    fn authorize(&self, name: &str, b: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder, String> {
+    fn authorize(&self, name: &str, b: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder, Failure> {
         use crate::spec::Auth;
-        let auth = self.auth.get(name).ok_or_else(|| format!("no auth block named {name} in the manifest"))?;
-        Ok(match auth {
+        let wrong = |why: &str| Failure::new("AuthError", format!("auth {name} {why}"));
+        Ok(match self.auth.get(name).ok_or_else(|| wrong("is no auth block of the manifest"))? {
             Auth::Basic { username, password } => b.basic_auth(secret(username)?, Some(secret(password)?)),
             Auth::Bearer { token } => b.bearer_auth(secret(token)?),
             Auth::ApiKey { header: Some(h), value, .. } => b.header(h.as_str(), secret(value)?),
             Auth::ApiKey { query: Some(q), value, .. } => b.query(&[(q.as_str(), secret(value)?)]),
-            Auth::ApiKey { .. } => return Err(format!("auth {name} needs a header or a query name")),
-            Auth::Oauth2ClientCredentials { .. } | Auth::LoginFlow { .. } => return Err(format!("auth {name}: this auth type is not implemented yet")),
+            Auth::ApiKey { .. } => return Err(wrong("needs a header or a query name")),
+            Auth::Oauth2ClientCredentials { .. } | Auth::LoginFlow { .. } => return Err(wrong("has a type that is not implemented yet")),
         })
     }
 
-    fn browser(&self) -> Result<&Rc<dyn Browser>, String> {
-        self.browser.as_ref().ok_or_else(|| "this host has no browser, ctx.goto and ctx.page_fetch are unavailable".to_string())
+    fn browser(&self) -> Result<&Rc<dyn Browser>, Failure> {
+        self.browser.as_ref().ok_or_else(|| Failure::new("BrowserError", "this host has no browser, ctx.goto and ctx.page_fetch are unavailable"))
     }
 
     fn resolve(&self, url: &str) -> String {
@@ -210,225 +234,219 @@ impl Host {
         self.main_world.set(allowed);
     }
 
-    fn human(&self) -> Result<Rc<dyn Human>, String> {
-        self.human.borrow().clone().ok_or_else(|| "this host has no person to ask, ctx.handoff and ctx.approve are unavailable".to_string())
+    fn human(&self, kind: &str) -> Result<Rc<dyn Human>, Failure> {
+        self.human.borrow().clone().ok_or_else(|| Failure::new(kind, "this host has no person to ask, ctx.handoff and ctx.approve are unavailable"))
+    }
+
+    /// The host calls a flow awaits.
+    async fn call(&self, name: &str, args: Value) -> Answer {
+        match name {
+            "http" => self.http(args).await,
+            "goto" => self.goto(args).await,
+            "page_fetch" => self.page_fetch(args).await,
+            "act" => self.act(args).await,
+            "handoff" => self.handoff(args).await,
+            "approve" => self.approve(args).await,
+            "final" => self.final_step(&args),
+            "now" => self.recorded(name, Value::Null, async { Ok(json!(now_ms())) }).await,
+            "random" => self.recorded(name, Value::Null, async { Ok(json!(fastrand::f64())) }).await,
+            "sleep" => {
+                let ms = args.as_u64().unwrap_or(0).min(60_000);
+                let nap = async {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    Ok(Value::Null)
+                };
+                self.recorded(name, json!(ms), nap).await
+            }
+            _ => Err(Failure::new("TypeError", format!("no host call {name}"))),
+        }
+    }
+
+    /// The host calls that answer at once, the last ones pure.
+    fn call_sync(&self, name: &str, args: Value) -> Answer {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        Ok(match name {
+            "emit" => return self.emit(args),
+            "known" => return self.effect(name, args.clone(), || json!(self.known.contains(&text(&args)))),
+            "log" => {
+                eprintln!("flow: {}", text(&args));
+                Value::Null
+            }
+            "html" => json!(text::html(&text(&args))),
+            "markdown" => json!(text::markdown(&text(&args))),
+            "script_json" => text::script_json(&text(&args["html"]), &text(&args["marker"])),
+            "select" => json!(text::select(&text(&args["html"]), &text(&args["css"])).map_err(|e| Failure::new("TypeError", e))?),
+            "iso" => json!(place::iso(&text(&args))),
+            "workplace" => json!(place::workplace(args["remote"].as_bool(), args["hybrid"].as_bool(), args["onsite"].as_bool())),
+            "workplace_text" => json!(place::workplace_text(&text(&args))),
+            "date" => json!(dates::date(&args)),
+            "month" => json!(dates::month(&args)),
+            "pay" => pay::pay(&args["min"], &args["max"], &args["currency"], &args["period"]),
+            "pay_text" => pay::pay_text(&text(&args["text"]), args["period"].as_str()),
+            _ => return Err(Failure::new("TypeError", format!("no host call {name}"))),
+        })
+    }
+
+    /// Answers a host call from the journal in replay, else runs it live and records it.
+    async fn recorded(&self, call: &str, args: Value, live: impl Future<Output = Answer>) -> Answer {
+        if self.journal.is_replay() {
+            return self.replayed(call, &args);
+        }
+        let started = Instant::now();
+        let answer = live.await;
+        self.journal.push(call, args, envelope(&answer), started.elapsed().as_millis() as u64);
+        answer
+    }
+
+    /// `recorded` for a call that does not wait.
+    fn effect(&self, call: &str, args: Value, live: impl FnOnce() -> Value) -> Answer {
+        if self.journal.is_replay() {
+            return self.replayed(call, &args);
+        }
+        let answer = Ok(live());
+        self.journal.push(call, args, envelope(&answer), 0);
+        answer
+    }
+
+    fn replayed(&self, call: &str, args: &Value) -> Answer {
+        opened(&self.journal.next(call, args).map_err(|e| Failure::new("ReplayMismatch", e))?)
     }
 
     /// A page action. A `fill` value written as `{{ secrets.name }}` is filled in only here, the journal keeps the
     /// template, so a password never reaches it.
-    async fn act(&self, args: String) -> String {
-        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+    async fn act(&self, args: Value) -> Answer {
         if args["do"] == "eval" && args["world"] == "main" && !self.main_world.get() {
-            return envelope_err("TypeError", "ctx.eval in the main world needs main_world: true in the flow's declaration");
+            return Err(Failure::new("TypeError", "ctx.eval in the main world needs main_world: true in the flow's declaration"));
         }
-        let mut live = args.clone();
+        let mut action = args.clone();
         if let Some(v) = args["value"].as_str().filter(|v| SECRET.is_match(v)) {
-            match secret(v) {
-                Ok(filled) => live["value"] = json!(filled),
-                Err(e) => return envelope_err("AuthError", &e),
-            }
+            action["value"] = json!(secret(v)?);
         }
-        let raw = match self.recorded("act", &args, async {
-            match self.shared.browser() {
-                Ok(b) => match b.act(&live).await {
-                    Ok(v) => json!({ "ok": v }),
-                    Err(e) => json!({ "error": format!("{}: {e}", args["do"].as_str().unwrap_or("act")), "kind": "BrowserError" }),
-                },
-                Err(e) => json!({ "error": e, "kind": "BrowserError" }),
-            }
-        }).await {
-            Ok(raw) => raw,
-            Err(e) => return e,
-        };
-        raw.to_string()
+        let live = async { self.shared.browser()?.act(&action).await.map_err(|e| Failure::new("BrowserError", format!("{}: {e}", action["do"].as_str().unwrap_or("act")))) };
+        self.recorded("act", args, live).await
     }
 
-    async fn handoff(&self, args: String) -> String {
-        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+    async fn handoff(&self, args: Value) -> Answer {
         let kind = args["kind"].as_str().unwrap_or("sign_in").to_string();
         let message = args["message"].as_str().unwrap_or_default().to_string();
         let timeout = Duration::from_secs(args["timeout"].as_u64().unwrap_or(600));
-        let raw = match self.recorded("handoff", &args, async {
-            match self.human() {
-                Ok(h) => match h.handoff(&kind, &message, timeout).await {
-                    Ok(()) => json!({ "ok": null }),
-                    Err(e) => json!({ "error": e, "kind": "HandoffFailed" }),
-                },
-                Err(e) => json!({ "error": e, "kind": "HandoffFailed" }),
-            }
-        }).await {
-            Ok(raw) => raw,
-            Err(e) => return e,
+        let live = async {
+            self.human("HandoffFailed")?.handoff(&kind, &message, timeout).await.map_err(|e| Failure::new("HandoffFailed", e))?;
+            Ok(Value::Null)
         };
-        raw.to_string()
+        self.recorded("handoff", args, live).await
     }
 
     /// Shows the values, returns a token bound to them when the person approves.
-    async fn approve(&self, args: String) -> String {
-        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
-        let fields = args["fields"].clone();
-        let mut shot = args["screenshot"].as_str().map(str::to_string);
-        if args["screenshot"] == Value::Bool(true) && !self.journal.is_replay()
-            && let Ok(b) = self.shared.browser()
-        {
-            shot = b.act(&json!({ "do": "screenshot" })).await.ok().and_then(|v| v.as_str().map(str::to_string));
-        }
-        // The journal keeps the approved values, not the screenshot.
-        let entry = json!({ "fields": fields });
-        let raw = match self.recorded("approve", &entry, async {
-            match self.human() {
-                Ok(h) => match h.approve(&fields, shot.as_deref()).await {
-                    Ok(true) => json!({ "ok": format!("approval-{:016x}-{:016x}", fastrand::u64(..), fastrand::u64(..)) }),
-                    Ok(false) => json!({ "error": "the person did not approve", "kind": "NotApproved" }),
-                    Err(e) => json!({ "error": e, "kind": "NotApproved" }),
-                },
-                Err(e) => json!({ "error": e, "kind": "NotApproved" }),
+    async fn approve(&self, args: Value) -> Answer {
+        let fields = &args["fields"];
+        let live = async {
+            let mut shot = args["screenshot"].as_str().map(str::to_string);
+            if args["screenshot"] == true
+                && let Ok(b) = self.shared.browser()
+            {
+                shot = b.act(&json!({ "do": "screenshot" })).await.ok().and_then(|v| v.as_str().map(str::to_string));
             }
-        }).await {
-            Ok(raw) => raw,
-            Err(e) => return e,
+            match self.human("NotApproved")?.approve(fields, shot.as_deref()).await {
+                Ok(true) => Ok(json!(format!("approval-{:016x}-{:016x}", fastrand::u64(..), fastrand::u64(..)))),
+                Ok(false) => Err(Failure::new("NotApproved", "the person did not approve")),
+                Err(e) => Err(Failure::new("NotApproved", e)),
+            }
         };
-        if let Some(token) = raw["ok"].as_str() {
-            self.approvals.borrow_mut().insert(token.to_string(), false);
-        }
-        raw.to_string()
+        // The journal keeps the approved values, not the screenshot.
+        let token = self.recorded("approve", json!({ "fields": fields }), live).await?;
+        self.approvals.borrow_mut().insert(token.as_str().unwrap_or_default().to_string(), false);
+        Ok(token)
     }
 
     /// The gate of the one irreversible step: a token from `approve`, used once. A dry run stops here.
-    fn final_step(&self, args: String) -> String {
-        let token = serde_json::from_str::<Value>(&args).ok().and_then(|v| v["token"].as_str().map(str::to_string)).unwrap_or_default();
+    fn final_step(&self, args: &Value) -> Answer {
         let mut approvals = self.approvals.borrow_mut();
-        match approvals.get(&token) {
-            None => return envelope_err("NotApproved", "ctx.final needs a token from ctx.approve"),
-            Some(true) => return envelope_err("NotApproved", "this approval was already used"),
-            Some(false) => {}
+        let used = approvals.get_mut(args["token"].as_str().unwrap_or_default()).ok_or_else(|| Failure::new("NotApproved", "ctx.final needs a token from ctx.approve"))?;
+        if *used {
+            return Err(Failure::new("NotApproved", "this approval was already used"));
         }
         if self.dry_run.get() {
-            return envelope_err("DryRun", "dry run stopped before the final step");
+            return Err(Failure::new("DryRun", "dry run stopped before the final step"));
         }
-        approvals.insert(token, true);
-        envelope_ok(Value::Null)
-    }
-
-    /// Answers a host call from the journal in replay, else runs it live and records it.
-    async fn recorded(&self, call: &str, args: &Value, live: impl Future<Output = Value>) -> Result<Value, String> {
-        if self.journal.is_replay() {
-            return self.journal.next(call, args).map_err(|e| envelope_err("ReplayMismatch", &e));
-        }
-        let started = Instant::now();
-        let raw = live.await;
-        self.journal.push(call, args.clone(), raw.clone(), started.elapsed().as_millis() as u64);
-        Ok(raw)
+        *used = true;
+        Ok(Value::Null)
     }
 
     /// Status rules and decoding shared by `http` and `page_fetch`.
-    fn finish(raw: Value, req: &Request, rules: &Rules) -> String {
-        if raw.get("error").is_some() {
-            return raw.to_string();
-        }
-        let status = raw["ok"]["status"].as_u64().unwrap_or(0) as u16;
+    fn finish(mut res: Value, req: &Request, rules: &Rules) -> Answer {
+        let status = res["status"].as_u64().unwrap_or(0) as u16;
+        let answered = || format!("{} answered {status}", req.url);
         if rules.gone.contains(&status) {
-            return envelope_err("Gone", &format!("{} answered {status}", req.url));
+            return Err(Failure::new("Gone", answered()));
         }
         if status >= 400 && !rules.ignore.contains(&status) {
-            return envelope_err("HttpStatus", &format!("{} answered {status}", req.url));
+            return Err(Failure::new("HttpStatus", answered()));
         }
-        decorate(raw["ok"].clone(), req.decode)
+        let text = res["text"].as_str().unwrap_or_default();
+        match req.decode {
+            Decode::Json => res["json"] = serde_json::from_str(text).unwrap_or(Value::Null),
+            Decode::Xml | Decode::Rss => res["xml"] = crate::helpers::xml::to_json(text).unwrap_or(Value::Null),
+            Decode::Html | Decode::Text => {}
+        }
+        Ok(res)
     }
 
-    fn parse_request(args: &Value, call: &str) -> Result<(Request, Rules), String> {
-        match (serde_json::from_value::<Request>(args["req"].clone()), serde_json::from_value::<Rules>(args["rules"].clone())) {
-            (Ok(req), Ok(rules)) => Ok((req, rules)),
-            (Err(e), _) | (_, Err(e)) => Err(envelope_err("TypeError", &format!("ctx.{call}: {e}"))),
-        }
+    fn parse_request(args: &Value, call: &str) -> Result<(Request, Rules), Failure> {
+        let wrong = |e: serde_json::Error| Failure::new("TypeError", format!("ctx.{call}: {e}"));
+        Ok((Request::deserialize(&args["req"]).map_err(wrong)?, Rules::deserialize(&args["rules"]).map_err(wrong)?))
     }
 
     /// Opens a page in the real browser, passing interstitials, and returns its html.
-    async fn goto(&self, args: String) -> String {
-        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+    async fn goto(&self, args: Value) -> Answer {
         let url = self.shared.resolve(args["url"].as_str().unwrap_or_default());
-        let secs = args["timeout"].as_u64().unwrap_or(60);
-        let raw = match self.recorded("goto", &args, async {
+        let timeout = Duration::from_secs(args["timeout"].as_u64().unwrap_or(60));
+        let live = async {
             self.shared.pacer.turn().await;
-            match self.shared.browser() {
-                Ok(b) => match b.goto(&url, Duration::from_secs(secs)).await {
-                    Ok(v) => json!({ "ok": v }),
-                    Err(e) => json!({ "error": format!("{url}: {e}"), "kind": "BrowserError" }),
-                },
-                Err(e) => json!({ "error": e, "kind": "BrowserError" }),
-            }
-        }).await {
-            Ok(raw) => raw,
-            Err(e) => return e,
+            self.shared.browser()?.goto(&url, timeout).await.map_err(|e| Failure::new("BrowserError", format!("{url}: {e}")))
         };
-        let (kind, detail) = match raw["ok"]["gate"]["kind"].as_str() {
-            Some("failed") => ("Blocked", "the challenge was not passed".to_string()),
-            Some("walled") => ("Blocked", format!("{} wall", raw["ok"]["gate"]["wall"].as_str().unwrap_or("unknown"))),
-            Some("unreachable") => ("NetworkError", raw["ok"]["gate"]["code"].as_str().unwrap_or_default().to_string()),
-            _ => return raw.to_string(),
-        };
-        envelope_err(kind, &format!("{url}: {detail}"))
+        let page = self.recorded("goto", args, live).await?;
+        let gate = &page["gate"];
+        match gate["kind"].as_str() {
+            Some("failed") => Err(Failure::new("Blocked", format!("{url}: the challenge was not passed"))),
+            Some("walled") => Err(Failure::new("Blocked", format!("{url}: {} wall", gate["wall"].as_str().unwrap_or("unknown")))),
+            Some("unreachable") => Err(Failure::new("NetworkError", format!("{url}: {}", gate["code"].as_str().unwrap_or_default()))),
+            _ => Ok(page),
+        }
     }
 
     /// `fetch` inside the browser tab's current origin, with its cookies. Needs a `goto` on that site first.
-    async fn page_fetch(&self, args: String) -> String {
-        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
-        let (req, rules) = match Self::parse_request(&args, "page_fetch") {
-            Ok(x) => x,
-            Err(e) => return e,
-        };
+    async fn page_fetch(&self, args: Value) -> Answer {
+        let (req, rules) = Self::parse_request(&args, "page_fetch")?;
         let url = self.shared.resolve(&req.url);
         let body = req.json.as_ref().map(Value::to_string).or_else(|| req.body.clone());
         let mut headers = json!(req.headers);
         if req.json.is_some() {
             headers["content-type"] = json!("application/json");
         }
-        let raw = match self.recorded("page_fetch", &args, async {
+        let live = async {
             self.shared.pacer.turn().await;
-            match self.shared.browser() {
-                Ok(b) => match b.fetch(&req.method.to_uppercase(), &url, &headers, body.as_deref()).await {
-                    Ok(r) if r["status"].is_u64() => json!({ "ok": r }),
-                    Ok(_) => json!({ "error": format!("{url}: fetch in page failed"), "kind": "NetworkError" }),
-                    Err(e) => json!({ "error": format!("{url}: {e}"), "kind": "BrowserError" }),
-                },
-                Err(e) => json!({ "error": e, "kind": "BrowserError" }),
-            }
-        }).await {
-            Ok(raw) => raw,
-            Err(e) => return e,
+            let res = self.shared.browser()?.fetch(&req.method.to_uppercase(), &url, &headers, body.as_deref()).await.map_err(|e| Failure::new("BrowserError", format!("{url}: {e}")))?;
+            if res["status"].is_u64() { Ok(res) } else { Err(Failure::new("NetworkError", format!("{url}: fetch in page failed"))) }
         };
-        Self::finish(raw, &req, &rules)
+        Self::finish(self.recorded("page_fetch", args, live).await?, &req, &rules)
     }
 
-    async fn http(&self, args: String) -> String {
-        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
-        let (req, rules) = match Self::parse_request(&args, "http") {
-            Ok(x) => x,
-            Err(e) => return e,
-        };
-        match self.recorded("http", &args, self.send(&req, &rules)).await {
-            Ok(raw) => Self::finish(raw, &req, &rules),
-            Err(e) => e,
-        }
+    async fn http(&self, args: Value) -> Answer {
+        let (req, rules) = Self::parse_request(&args, "http")?;
+        Self::finish(self.recorded("http", args, self.send(&req, &rules)).await?, &req, &rules)
     }
 
     /// Sends a request, retrying network errors and the rule's retry and rate limit statuses with backoff.
-    async fn send(&self, req: &Request, rules: &Rules) -> Value {
+    async fn send(&self, req: &Request, rules: &Rules) -> Answer {
         let url = self.shared.resolve(&req.url);
-        let mut last = Value::Null;
-        let mut wait = Duration::ZERO;
+        let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes()).unwrap_or(reqwest::Method::GET);
+        let mut last = Ok(Value::Null);
         for attempt in 0..4u32 {
-            if attempt > 0 {
-                tokio::time::sleep(wait).await;
-            }
             self.shared.pacer.turn().await;
-            let method = reqwest::Method::from_bytes(req.method.to_uppercase().as_bytes()).unwrap_or(reqwest::Method::GET);
-            let mut b = self.shared.client.request(method, &url).query(&req.query.iter().collect::<Vec<_>>());
+            let mut b = self.shared.client.request(method.clone(), &url).query(&req.query.iter().collect::<Vec<_>>());
             if let Some(name) = &req.auth {
-                b = match self.shared.authorize(name, b) {
-                    Ok(b) => b,
-                    Err(e) => return json!({ "error": e, "kind": "AuthError" }),
-                };
+                b = self.shared.authorize(name, b)?;
             }
             for (k, v) in &req.headers {
                 b = b.header(k, v);
@@ -440,51 +458,49 @@ impl Host {
             } else if let Some(body) = &req.body {
                 b = b.body(body.clone());
             }
-            match b.send().await {
+            let mut wait = 1 << attempt;
+            match Self::answer(b).await {
                 Ok(res) => {
-                    let status = res.status().as_u16();
-                    let headers: serde_json::Map<String, Value> =
-                        res.headers().iter().filter_map(|(k, v)| Some((k.as_str().to_string(), Value::String(v.to_str().ok()?.to_string())))).collect();
-                    let text = match read_capped(res).await {
-                        Ok(text) => text,
-                        Err(BodyError::TooLarge) => return json!({ "error": format!("{url}: answer larger than {} MB", MAX_RESPONSE >> 20), "kind": "TooLarge" }),
-                        Err(BodyError::Broken(e)) => {
-                            wait = Duration::from_secs(1 << attempt);
-                            last = json!({ "error": format!("{url}: {e}"), "kind": "NetworkError" });
-                            continue;
-                        }
-                    };
+                    let status = res["status"].as_u64().unwrap_or(0) as u16;
                     let limited = (status == 429 && !rules.ignore.contains(&status)) || rules.rate_limited.contains(&status);
-                    let backoff = if limited { 15 * u64::from(attempt + 1) } else { 1 << attempt };
+                    if !(limited || rules.retry.contains(&status)) {
+                        return Ok(res);
+                    }
+                    if limited {
+                        wait = 15 * u64::from(attempt + 1);
+                    }
                     // Retry-After is seconds or an HTTP date. Some sites send 0 while they throttle, which says nothing.
-                    let after = headers.get("retry-after").and_then(Value::as_str).and_then(|v| {
+                    let after = res["headers"]["retry-after"].as_str().and_then(|v| {
                         v.parse().ok().or_else(|| u64::try_from(chrono::DateTime::parse_from_rfc2822(v).ok()?.timestamp() - chrono::Utc::now().timestamp()).ok())
                     });
-                    let after = after.filter(|s| *s > 0);
-                    wait = Duration::from_secs(after.unwrap_or(backoff).min(120));
-                    last = json!({ "ok": { "status": status, "headers": headers, "text": text } });
-                    if !(limited || rules.retry.contains(&status)) {
-                        return last;
-                    }
+                    wait = after.filter(|s| *s > 0).unwrap_or(wait).min(120);
+                    last = Ok(res);
                 }
-                Err(e) => {
-                    wait = Duration::from_secs(1 << attempt);
-                    last = json!({ "error": format!("{url}: {e}"), "kind": "NetworkError" });
-                }
+                Err(e) if body::too_large(&e) => return Err(Failure::new("TooLarge", format!("{url}: answer larger than {} MB", MAX_RESPONSE >> 20))),
+                Err(e) => last = Err(Failure::new("NetworkError", format!("{url}: {e}"))),
+            }
+            if attempt < 3 {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         }
         last
     }
 
-    fn emit(&self, args: String) -> String {
-        let args: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
-        let kind = args["type"].as_str().unwrap_or_default().to_string();
+    async fn answer(request: reqwest::RequestBuilder) -> reqwest::Result<Value> {
+        let res = request.send().await?;
+        let status = res.status().as_u16();
+        let headers: serde_json::Map<String, Value> = res.headers().iter().filter_map(|(k, v)| Some((k.to_string(), json!(v.to_str().ok()?)))).collect();
+        Ok(json!({ "status": status, "headers": headers, "text": read_capped(res).await? }))
+    }
+
+    fn emit(&self, args: Value) -> Answer {
+        let kind = args["type"].as_str().unwrap_or_default();
         if kind.is_empty() || !args["record"].is_object() {
-            return envelope_err("TypeError", "ctx.emit(type, record) needs a type name and an object");
+            return Err(Failure::new("TypeError", "ctx.emit(type, record) needs a type name and an object"));
         }
-        let stored = match self.shared.records.normalize(&kind, args["record"].clone()) {
+        let stored = match self.shared.records.normalize(kind, args["record"].clone()) {
             Ok(record) => {
-                self.records.borrow_mut().push((kind.clone(), record.clone()));
+                self.records.borrow_mut().push((kind.to_string(), record.clone()));
                 record
             }
             Err(why) => {
@@ -494,28 +510,7 @@ impl Host {
         };
         // The journal holds the record as stored, after the app's rules, so replay fails on a changed result but
         // not on a cleanup that only drops coercions the rules already do.
-        let entry = json!({ "type": kind, "record": stored });
-        if self.journal.is_replay() {
-            return match self.journal.next("emit", &entry) {
-                Ok(raw) => raw.to_string(),
-                Err(e) => envelope_err("ReplayMismatch", &e),
-            };
-        }
-        self.journal.push("emit", entry, json!({ "ok": null }), 0);
-        envelope_ok(Value::Null)
-    }
-
-    /// The clock and randomness: recorded live, answered from the journal in replay.
-    fn effect(&self, call: &str, args: Value, live: impl FnOnce() -> Value) -> String {
-        if self.journal.is_replay() {
-            return match self.journal.next(call, &args) {
-                Ok(raw) => raw.to_string(),
-                Err(e) => envelope_err("ReplayMismatch", &e),
-            };
-        }
-        let raw = json!({ "ok": live() });
-        self.journal.push(call, args, raw.clone(), 0);
-        raw.to_string()
+        self.effect("emit", json!({ "type": kind, "record": stored }), || Value::Null)
     }
 }
 
@@ -527,28 +522,6 @@ pub fn tidy(v: Value) -> Value {
         Value::Object(map) => Value::Object(map.into_iter().map(|(k, x)| (k, tidy(x))).filter(|(_, x)| !matches!(x, Value::String(s) if s.is_empty()) && !x.is_null()).collect()),
         other => other,
     }
-}
-
-fn decorate(mut res: Value, decode: Decode) -> String {
-    let text = res["text"].as_str().unwrap_or_default().to_string();
-    match decode {
-        Decode::Json => res["json"] = serde_json::from_str(&text).unwrap_or(Value::Null),
-        Decode::Xml | Decode::Rss => res["xml"] = crate::helpers::xml::to_json(&text).unwrap_or(Value::Null),
-        Decode::Html | Decode::Text => {}
-    }
-    envelope_ok(res)
-}
-
-fn envelope_ok(v: Value) -> String {
-    json!({ "ok": v }).to_string()
-}
-
-fn envelope_err(kind: &str, message: &str) -> String {
-    json!({ "error": message, "kind": kind }).to_string()
-}
-
-fn pure(f: impl Fn(Value) -> Value + 'static) -> impl Fn(String) -> String + 'static {
-    move |args: String| envelope_ok(f(serde_json::from_str(&args).unwrap_or(Value::Null)))
 }
 
 /// Run `flow` from a CommonJS bundle `code` with `arg` (the tenant or the inputs).
@@ -569,56 +542,12 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
         let setup = || -> rquickjs::Result<()> {
             ctx.eval::<(), _>("globalThis.console = { log() {}, info() {}, warn() {}, error() {}, debug() {} };")?;
             ctx.eval::<(), _>(SES)?;
+            // Arguments and answers cross the sandbox border as JSON text.
+            let parse = |args: String| serde_json::from_str(&args).unwrap_or(Value::Null);
             let raw = Object::new(ctx.clone())?;
-            let hh = h.clone();
-            raw.set("http", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.http(args).await } }))?)?;
-            let hh = h.clone();
-            raw.set("goto", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.goto(args).await } }))?)?;
-            let hh = h.clone();
-            raw.set("page_fetch", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.page_fetch(args).await } }))?)?;
-            let hh = h.clone();
-            raw.set("act", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.act(args).await } }))?)?;
-            let hh = h.clone();
-            raw.set("handoff", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.handoff(args).await } }))?)?;
-            let hh = h.clone();
-            raw.set("approve", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.approve(args).await } }))?)?;
-            let hh = h.clone();
-            raw.set("final", Function::new(ctx.clone(), Async(move |args: String| { let hh = hh.clone(); async move { hh.final_step(args) } }))?)?;
-            let hh = h.clone();
-            raw.set("emit", Function::new(ctx.clone(), move |args: String| hh.emit(args))?)?;
-            raw.set("log", Function::new(ctx.clone(), |args: String| { eprintln!("flow: {}", serde_json::from_str::<String>(&args).unwrap_or(args)); envelope_ok(Value::Null) })?)?;
-            let hh = h.clone();
-            raw.set("now", Function::new(ctx.clone(), Async(move |_: String| { let hh = hh.clone(); async move { hh.effect("now", Value::Null, || json!(now_ms())) } }))?)?;
-            let hh = h.clone();
-            raw.set("random", Function::new(ctx.clone(), Async(move |_: String| { let hh = hh.clone(); async move { hh.effect("random", Value::Null, || json!(fastrand::f64())) } }))?)?;
-            let hh = h.clone();
-            raw.set("sleep", Function::new(ctx.clone(), Async(move |args: String| {
-                let hh = hh.clone();
-                async move {
-                    let ms = serde_json::from_str::<u64>(&args).unwrap_or(0).min(60_000);
-                    if !hh.journal.is_replay() {
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
-                    }
-                    hh.effect("sleep", json!(ms), || Value::Null)
-                }
-            }))?)?;
-            let hh = h.clone();
-            raw.set("known", Function::new(ctx.clone(), move |args: String| {
-                let id: String = serde_json::from_str(&args).unwrap_or_default();
-                let live = hh.known.contains(&id);
-                hh.effect("known", json!(id), || json!(live))
-            }))?;
-            raw.set("html", Function::new(ctx.clone(), pure(|v| json!(text::html(v.as_str().unwrap_or_default())))))?;
-            raw.set("markdown", Function::new(ctx.clone(), pure(|v| json!(text::markdown(v.as_str().unwrap_or_default())))))?;
-            raw.set("script_json", Function::new(ctx.clone(), pure(|v| text::script_json(v["html"].as_str().unwrap_or_default(), v["marker"].as_str().unwrap_or_default()))))?;
-            raw.set("select", Function::new(ctx.clone(), pure(|v| text::select(v["html"].as_str().unwrap_or_default(), v["css"].as_str().unwrap_or_default()))))?;
-            raw.set("workplace_text", Function::new(ctx.clone(), pure(|v| json!(place::workplace_text(v.as_str().unwrap_or_default())))))?;
-            raw.set("month", Function::new(ctx.clone(), pure(|v| json!(dates::month(&v)))))?;
-            raw.set("iso", Function::new(ctx.clone(), pure(|v| json!(place::iso(v.as_str().unwrap_or_default())))))?;
-            raw.set("date", Function::new(ctx.clone(), pure(|v| json!(dates::date(&v)))))?;
-            raw.set("pay_text", Function::new(ctx.clone(), pure(|v| pay::pay_text(v["text"].as_str().unwrap_or_default(), v["period"].as_str()))))?;
-            raw.set("pay", Function::new(ctx.clone(), pure(|v| pay::pay(&v["min"], &v["max"], &v["currency"], &v["period"]))))?;
-            raw.set("workplace", Function::new(ctx.clone(), pure(|v| json!(place::workplace(v["remote"].as_bool(), v["hybrid"].as_bool(), v["onsite"].as_bool())))))?;
+            let calls = h.clone();
+            raw.set("call", Function::new(ctx.clone(), Async(move |name: String, args: String| { let h = calls.clone(); async move { envelope(&h.call(&name, parse(args)).await).to_string() } }))?)?;
+            raw.set("callSync", Function::new(ctx.clone(), move |name: String, args: String| envelope(&h.call_sync(&name, parse(args))).to_string())?)?;
             ctx.globals().set("__host", raw)?;
             ctx.eval::<(), _>(PRELUDE)?;
             Ok(())
@@ -631,21 +560,21 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
         let out: String = promise.into_future::<String>().await.catch(&ctx).map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok::<String, anyhow::Error>(out)
     });
-    let out: String = match tokio::time::timeout(limits.time, run).await {
-        Ok(Ok(Ok(out))) => out,
-        // The interrupt handler stops a flow that runs past its time, QuickJS reports that as an engine error.
-        Ok(Ok(Err(_))) if now_ms() > deadline_ms.load(Ordering::Relaxed) => json!({ "error": format!("flow exceeded {:?}", limits.time), "kind": "Timeout" }).to_string(),
-        // QuickJS reports an exhausted heap only as a failed job.
-        Ok(Ok(Err(e))) if e.to_string().contains("queued job") => json!({ "error": format!("{e}, most likely the sandbox memory limit (limits.memory_mb)"), "kind": "EngineError" }).to_string(),
-        Ok(Ok(Err(e))) => json!({ "error": e.to_string(), "kind": "EngineError" }).to_string(),
-        Ok(Err(e)) => json!({ "error": e.to_string(), "kind": "EngineError" }).to_string(),
-        Err(_) => json!({ "error": format!("flow exceeded {:?}", limits.time), "kind": "Timeout" }).to_string(),
-    };
-    let _ = rt.idle().await;
-    let parsed: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
-    let result = match parsed.get("error") {
-        Some(err) => Err(Failure { kind: parsed["kind"].as_str().unwrap_or("Error").into(), message: err.as_str().unwrap_or_default().into() }),
-        None => Ok(parsed["ok"].clone()),
+    let timeout = || Failure::new("Timeout", format!("flow exceeded {:?}", limits.time));
+    let result = match tokio::time::timeout(limits.time, run).await {
+        // Whatever the flow still waits for is dropped with the runtime.
+        Err(_) => Err(timeout()),
+        Ok(ended) => {
+            let _ = rt.idle().await;
+            match ended.map_err(anyhow::Error::from).flatten() {
+                Ok(out) => opened(&serde_json::from_str(&out)?),
+                // The interrupt handler stops a flow that runs past its time, QuickJS reports that as an engine error.
+                Err(_) if now_ms() > deadline_ms.load(Ordering::Relaxed) => Err(timeout()),
+                // QuickJS reports an exhausted heap only as a failed job.
+                Err(e) if e.to_string().contains("queued job") => Err(Failure::new("EngineError", format!("{e}, most likely the sandbox memory limit (limits.memory_mb)"))),
+                Err(e) => Err(Failure::new("EngineError", e)),
+            }
+        }
     };
     Ok(Outcome { records: host.take_records(), journal: host.journal.take(), result, unused: host.journal.leftover() })
 }
@@ -657,7 +586,7 @@ fn now_ms() -> u64 {
 static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}").unwrap());
 
 /// Fills `{{ secrets.name }}` from the environment variable `SITEDRIVER_SECRET_NAME`.
-fn secret(template: &str) -> Result<String, String> {
+fn secret(template: &str) -> Result<String, Failure> {
     let mut missing = None;
     let out = SECRET.replace_all(template, |c: &regex::Captures| {
         let var = format!("SITEDRIVER_SECRET_{}", c[1].to_uppercase());
@@ -667,7 +596,7 @@ fn secret(template: &str) -> Result<String, String> {
         })
     });
     match missing {
-        Some(var) => Err(format!("{var} is not set")),
+        Some(var) => Err(Failure::new("AuthError", format!("{var} is not set"))),
         None => Ok(out.into_owned()),
     }
 }

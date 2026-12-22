@@ -15,15 +15,6 @@ pub enum OneOrMany<T> {
     Many(Vec<T>),
 }
 
-impl<T> OneOrMany<T> {
-    pub fn as_slice(&self) -> &[T] {
-        match self {
-            Self::One(x) => std::slice::from_ref(x),
-            Self::Many(xs) => xs,
-        }
-    }
-}
-
 /// Everything a reviewer or the engine must see without running the flows.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -90,7 +81,6 @@ pub struct Tenants {
     pub filter: IndexMap<String, String>,
 }
 
-/// Enforced by the engine per identity and host.
 /// How the site's requests leave the machine.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -106,12 +96,10 @@ pub struct Network {
 pub struct Limits {
     #[serde(default)]
     pub requests_per_minute: Option<u32>,
-    #[serde(default)]
-    pub concurrency: Option<u32>,
     /// Wall clock budget for one run of a flow, 120 seconds when missing.
     #[serde(default)]
     pub run_seconds: Option<u32>,
-    /// Sandbox memory for one run, 512 MB when missing. Large JSON answers need room for the text and the tree.
+    /// Sandbox memory for one run, 256 MB when missing. Large JSON answers need room for the text and the tree.
     #[serde(default)]
     pub memory_mb: Option<u32>,
 }
@@ -301,54 +289,5 @@ pub struct Rules {
     #[serde(default)]
     pub rate_limited: Vec<u16>,
     #[serde(default)]
-    pub refresh_auth_then_retry: Vec<u16>,
-    #[serde(default)]
     pub ignore: Vec<u16>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Assert {
-    #[serde(default)]
-    pub status: Option<OneOrMany<u16>>,
-    #[serde(default)]
-    pub css: Option<OneOrMany<String>>,
-    #[serde(default)]
-    pub text: Option<OneOrMany<String>>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub jq: Option<String>,
-    #[serde(default)]
-    pub severity: Severity,
-    #[serde(default)]
-    pub timeout: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Severity {
-    #[default]
-    Fail,
-    Warn,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum HandoffKind {
-    SignIn,
-    Password,
-    Otp,
-    Captcha,
-    Consent,
-}
-
-/// `isolated` sees the DOM, storage and the page origin but not the site's JS variables. `main` sees the site's own
-/// JS state; the engine refuses it while a bot challenge is on the page, reading there makes the challenge fail.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum World {
-    #[default]
-    Isolated,
-    Main,
 }

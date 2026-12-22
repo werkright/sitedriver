@@ -98,16 +98,15 @@ pub fn script_json(html: &str, marker: &str) -> Value {
 }
 
 /// Elements of an html document or fragment matching a CSS selector, with their text, inner html and attributes.
-pub fn select(html: &str, css: &str) -> Value {
-    let Ok(selector) = scraper::Selector::parse(css) else { return json!({ "error": format!("bad selector {css}") }) };
+pub fn select(html: &str, css: &str) -> Result<Vec<Value>, String> {
+    let selector = scraper::Selector::parse(css).map_err(|_| format!("bad selector {css}"))?;
     let doc = scraper::Html::parse_document(html);
-    let found: Vec<Value> = doc
+    Ok(doc
         .select(&selector)
         .map(|el| {
             let text = el.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
             let attrs: serde_json::Map<String, Value> = el.value().attrs().map(|(k, v)| (k.to_string(), json!(v))).collect();
             json!({ "text": text, "raw": el.text().collect::<String>(), "html": el.inner_html(), "attrs": attrs })
         })
-        .collect();
-    json!(found)
+        .collect())
 }

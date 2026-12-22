@@ -25,7 +25,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 fastrand = "2"
 quick-xml = { version = "0.42", features = ["escape-html"] }
 oxc = { version = "0.163", features = ["transformer", "codegen", "semantic"] }
+oxc_ecmascript = "0.163"
 regex = "1"
+base64 = "0.23"
+http = "1"
+http-body-util = "0.1"
 keshvar = { version = "0.7", features = ["translations"] }
 scraper = "0.29"
 htmd = "0.8"

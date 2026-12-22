@@ -8,8 +8,11 @@ use serde_json::{Map, Value};
 
 pub fn to_json(xml: &str) -> anyhow::Result<Value> {
     let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
     let mut stack: Vec<(String, Map<String, Value>, String)> = vec![(String::new(), Map::new(), String::new())];
     loop {
+        // The root entry stays on the stack to the end.
+        let Some((_, children, text)) = stack.last_mut() else { break };
         match reader.read_event()? {
             Event::Start(e) => {
                 let mut attrs = Map::new();
@@ -18,50 +21,26 @@ pub fn to_json(xml: &str) -> anyhow::Result<Value> {
                 }
                 stack.push((e.name().as_ref().to_string(), attrs, String::new()));
             }
-            Event::Empty(e) => {
-                let mut attrs = Map::new();
-                for a in e.attributes().flatten() {
-                    attrs.insert(format!("@{}", a.key.as_ref()), Value::String(a.normalized_value(quick_xml::XmlVersion::Implicit1_0)?.into_owned()));
-                }
-                let name = e.name().as_ref().to_string();
-                let value = if attrs.is_empty() { Value::String(String::new()) } else { Value::Object(attrs) };
-                if let Some(parent) = stack.last_mut() {
-                    insert(&mut parent.1, name, value);
-                }
-            }
-            Event::Text(t) => {
-                if let Some(top) = stack.last_mut() {
-                    top.2.push_str(&t.xml10_content());
-                }
-            }
-            Event::GeneralRef(r) => {
-                if let Some(top) = stack.last_mut() {
-                    let name: &str = r.as_ref();
-                    match (r.resolve_char_ref()?, quick_xml::escape::resolve_html5_entity(name)) {
-                        (Some(c), _) => top.2.push(c),
-                        (None, Some(text)) => top.2.push_str(text),
-                        (None, None) => top.2.push_str(&format!("&{name};")),
-                    }
-                }
-            }
-            Event::CData(c) => {
-                if let Some(top) = stack.last_mut() {
-                    top.2.push_str(c.as_ref());
-                }
-            }
+            Event::Text(t) => text.push_str(&t.xml10_content()),
+            Event::CData(c) => text.push_str(c.as_ref()),
+            Event::GeneralRef(r) => match (r.resolve_char_ref()?, quick_xml::escape::resolve_html5_entity(r.as_ref())) {
+                (Some(c), _) => text.push(c),
+                (None, Some(known)) => text.push_str(known),
+                (None, None) => text.push_str(&format!("&{};", AsRef::<str>::as_ref(&r))),
+            },
             Event::End(_) => {
-                let Some((name, children, text)) = stack.pop() else { break };
-                let value = if children.is_empty() {
-                    Value::String(text.trim().to_string())
+                let (text, mut value) = (text.trim().to_string(), std::mem::take(children));
+                let Some((name, ..)) = stack.pop() else { break };
+                let value = if value.is_empty() {
+                    Value::String(text)
                 } else {
-                    let mut children = children;
-                    if !text.trim().is_empty() {
-                        children.insert("#text".into(), Value::String(text.trim().to_string()));
+                    if !text.is_empty() {
+                        value.insert("#text".into(), Value::String(text));
                     }
-                    Value::Object(children)
+                    Value::Object(value)
                 };
-                if let Some(parent) = stack.last_mut() {
-                    insert(&mut parent.1, name, value);
+                if let Some((_, parent, _)) = stack.last_mut() {
+                    insert(parent, name, value);
                 }
             }
             Event::Eof => break,

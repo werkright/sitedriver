@@ -12,6 +12,8 @@ use chromey::cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyE
 use chromey::cdp::browser_protocol::page::{CaptureScreenshotFormat, CaptureScreenshotParams, CreateIsolatedWorldParams};
 use chromey::cdp::browser_protocol::target::{CloseTargetParams, CreateTargetParams};
 use chromey::cdp::js_protocol::runtime::EvaluateParams;
+use chromey::detection::{DetectionOptions, default_executable};
+use chromey::layout::Point;
 use futures::StreamExt;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -42,25 +44,11 @@ pub struct Config {
     pub window: (u32, u32),
 }
 
-const CHROMES: &[&str] = &["google-chrome-stable", "google-chrome", "chromium", "chromium-browser", "brave", "brave-browser"];
-
-/// The first browser binary on PATH, then the usual macOS install locations.
-pub fn find_chrome() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let on_path = CHROMES.iter().find_map(|name| std::env::split_paths(&path).map(|dir| dir.join(name)).find(|p| p.is_file()));
-    on_path.or_else(|| {
-        ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium"]
-            .into_iter()
-            .map(PathBuf::from)
-            .find(|p| p.is_file())
-    })
-}
-
 impl Config {
     pub fn from_env() -> Result<Self> {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let connect = var("SITEDRIVER_CDP_URL");
-        let chrome = match var("SITEDRIVER_CHROME").map(PathBuf::from).or_else(find_chrome) {
+        let chrome = match var("SITEDRIVER_CHROME").map(PathBuf::from).or_else(|| default_executable(DetectionOptions { msedge: false, ..Default::default() }).ok()) {
             Some(c) => c,
             None if connect.is_some() => PathBuf::new(),
             None => anyhow::bail!("no Chrome, Chromium or Brave found, set SITEDRIVER_CHROME or SITEDRIVER_CDP_URL"),
@@ -156,15 +144,14 @@ impl Browser {
         if let Some(port) = cfg.debug_port {
             b = b.port(port);
         }
-        let (inner, mut handler) = chromey::Browser::launch(b.build().map_err(anyhow::Error::msg)?).await.context("launch chrome")?;
-        let handler = tokio::spawn(async move {
-            while let Some(ev) = handler.next().await {
-                if ev.is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(Self { inner, handler })
+        let (inner, handler) = chromey::Browser::launch(b.build().map_err(anyhow::Error::msg)?).await.context("launch chrome")?;
+        Ok(Self::driven(inner, handler))
+    }
+
+    /// chromey answers nothing until something polls its handler.
+    fn driven(inner: chromey::Browser, handler: chromey::Handler) -> Self {
+        let handler = tokio::spawn(handler.take_while(|ev| std::future::ready(ev.is_ok())).for_each(|_| std::future::ready(())));
+        Self { inner, handler }
     }
 
     /// Chrome answers DevTools only for an IP or localhost in the Host header, so the host is resolved to an IP.
@@ -174,15 +161,8 @@ impl Browser {
         let host = parsed.host_str().context("SITEDRIVER_CDP_URL needs a host")?;
         let port = parsed.port_or_known_default().unwrap_or(9222);
         let addr = tokio::net::lookup_host((host, port)).await?.next().with_context(|| format!("cannot resolve {host}"))?;
-        let (inner, mut handler) = chromey::Browser::connect(format!("http://{addr}")).await.context("connect to the browser")?;
-        let handler = tokio::spawn(async move {
-            while let Some(ev) = handler.next().await {
-                if ev.is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(Self { inner, handler })
+        let (inner, handler) = chromey::Browser::connect(format!("http://{addr}")).await.context("connect to the browser")?;
+        Ok(Self::driven(inner, handler))
     }
 
     /// One tab for a flow run. It stays open between calls, so cookies and a passed challenge carry over.
@@ -191,7 +171,9 @@ impl Browser {
         // when two runs share one window.
         let mut target = CreateTargetParams::new("about:blank");
         target.new_window = Some(true);
-        Ok(Tab { page: self.inner.new_page(target).await?, mouse: std::sync::Mutex::new((40.0 + fastrand::f64() * 200.0, 40.0 + fastrand::f64() * 120.0)) })
+        let page = self.inner.new_page(target).await?;
+        page.move_mouse(Point::new(40.0 + fastrand::f64() * 200.0, 40.0 + fastrand::f64() * 120.0)).await?;
+        Ok(Tab { page })
     }
 
     /// Ends this connection and leaves the browser running, for browsers reached with `SITEDRIVER_CDP_URL`.
@@ -208,8 +190,6 @@ impl Browser {
 
 pub struct Tab {
     page: chromey::Page,
-    /// Where the mouse is, so the next click moves from here instead of jumping.
-    mouse: std::sync::Mutex<(f64, f64)>,
 }
 
 impl Tab {
@@ -232,7 +212,7 @@ impl Tab {
         if matches!(gate, Gate::Passed { .. }) {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        let read = iso_eval(&self.page, "({ title: document.title, html: document.documentElement ? document.documentElement.outerHTML : '' })").await;
+        let read = script(&self.page, "read()").await;
         Visit {
             url: self.page.url().await.ok().flatten().unwrap_or_else(|| url.to_string()),
             title: read["title"].as_str().unwrap_or_default().to_string(),
@@ -244,14 +224,9 @@ impl Tab {
 
     /// `fetch` from inside the current page's origin with its cookies, for the JSON a site's own frontend reads.
     /// Runs in an isolated world like every other read.
-    pub async fn fetch(&self, method: &str, url: &str, headers: &serde_json::Value, body: Option<&str>) -> serde_json::Value {
-        let init = serde_json::json!({ "method": method, "headers": headers, "body": body, "credentials": "include" });
-        let expression = format!(
-            "fetch({}, {}).then(async (r) => ({{ status: r.status, headers: Object.fromEntries(r.headers.entries()), text: await r.text() }}))",
-            serde_json::Value::String(url.to_string()),
-            init
-        );
-        iso_eval_async(&self.page, &expression).await
+    pub async fn fetch(&self, method: &str, url: &str, headers: &Value, body: Option<&str>) -> Value {
+        let init = json!({ "method": method, "headers": headers, "body": body, "credentials": "include" });
+        script(&self.page, &format!("fetch({}, {init})", json!(url))).await
     }
 
     /// One input or read on the current page, `action.do` names it. Targets are a CSS selector, `text=` plus
@@ -263,16 +238,17 @@ impl Tab {
         match action["do"].as_str().unwrap_or_default() {
             "click" => {
                 let at = self.locate(target, false).await?;
-                self.glide(at).await;
-                click(page, at.0, at.1).await;
+                page.move_mouse_smooth(at).await.map_err(|e| e.to_string())?;
+                click(page, at).await;
                 settle().await;
                 Ok(Value::Null)
             }
             "fill" => {
-                let at = self.locate(target, true).await?;
-                self.glide(at).await;
-                click(page, at.0, at.1).await;
-                // `locate` with `select` selected the old value, Backspace removes it like a person would.
+                let at = self.locate(target, false).await?;
+                page.move_mouse_smooth(at).await.map_err(|e| e.to_string())?;
+                click(page, at).await;
+                // Selected only now, the click would undo it. Backspace removes the old value like a person would.
+                self.locate(target, true).await?;
                 key(page, "Backspace", "Backspace", 8, None).await;
                 for c in action["value"].as_str().unwrap_or_default().chars() {
                     let text = c.to_string();
@@ -284,8 +260,11 @@ impl Tab {
                 Ok(Value::Null)
             }
             "choose" => {
-                let expression = format!("(() => {{ {LOCATE}; return (() => {{ const el = locate({target}, false); if (!el) return {{ error: 'no element' }}; if (el.tagName !== 'SELECT') return {{ error: 'not a select' }}; const want = {value}; const o = [...el.options].find((o) => o.value === want) || [...el.options].find((o) => o.textContent.trim() === want); if (!o) return {{ error: 'no option ' + want }}; el.value = o.value; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return {{ ok: o.textContent.trim() }}; }})(); }})()", target = target, value = action["value"]);
-                answer(iso_eval(page, &expression).await)
+                let chosen = script(page, &format!("choose({target}, {})", action["value"])).await;
+                match chosen.as_str() {
+                    Some(why) => Err(why.to_string()),
+                    None => Ok(chosen["chosen"].clone()),
+                }
             }
             "upload" => {
                 let css = target.as_str().ok_or("upload needs one CSS selector")?;
@@ -300,23 +279,20 @@ impl Tab {
             "visible" => Ok(json!(self.locate(target, false).await.is_ok())),
             "wait" => {
                 let timeout = Duration::from_secs(action["timeout"].as_u64().unwrap_or(20));
-                let expression = format!("(() => {{ {LOCATE}; return (() => {{ const w = {w}; if (w.css && !locate(w.css, false)) return false; if (w.text && ![].concat(w.text).some((t) => document.body.innerText.includes(t))) return false; if (w.url && ![].concat(w.url).some((u) => location.href.includes(u))) return false; if (w.gone && locate(w.gone, false)) return false; return true; }})(); }})()", w = action);
+                let reached = format!("reached({action})");
                 let started = Instant::now();
                 if let Some(ms) = action["ms"].as_u64() {
                     tokio::time::sleep(Duration::from_millis(ms.min(60_000))).await;
                 }
                 while started.elapsed() < timeout {
-                    if iso_eval(page, &expression).await == Value::Bool(true) {
+                    if script(page, &reached).await == true {
                         return Ok(Value::Null);
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 Err(format!("waited {}s for {}", timeout.as_secs(), action))
             }
-            "read" => {
-                let read = iso_eval(page, "({ url: location.href, title: document.title, html: document.documentElement ? document.documentElement.outerHTML : '' })").await;
-                Ok(read)
-            }
+            "read" => Ok(script(page, "read()").await),
             "eval" => {
                 let code = action["code"].as_str().unwrap_or_default();
                 if action["world"].as_str() == Some("main") {
@@ -326,7 +302,7 @@ impl Tab {
                     let eval = EvaluateParams::builder().expression(code).return_by_value(true).await_promise(true).build().map_err(|e| e.to_string())?;
                     return Ok(page.execute(eval).await.map_err(|e| e.to_string())?.result.result.value.clone().unwrap_or(Value::Null));
                 }
-                Ok(iso_eval_async(page, code).await)
+                Ok(iso_eval(page, code).await)
             }
             "screenshot" => {
                 let shot = CaptureScreenshotParams::builder().format(CaptureScreenshotFormat::Png).build();
@@ -337,37 +313,11 @@ impl Tab {
         }
     }
 
-    /// Moves the mouse to `to` along a slightly bent path that speeds up and slows down, as a hand does. An agent
-    /// whose cursor jumps from click to click is told apart from people by that alone.
-    async fn glide(&self, to: (f64, f64)) {
-        let from = *self.mouse.lock().unwrap();
-        let distance = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
-        let steps = (distance / 25.0).clamp(6.0, 40.0) as usize;
-        let bend = (fastrand::f64() - 0.5) * distance * 0.25;
-        let (nx, ny) = if distance > 0.0 { (-(to.1 - from.1) / distance, (to.0 - from.0) / distance) } else { (0.0, 0.0) };
-        for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            let eased = t * t * (3.0 - 2.0 * t);
-            let arc = (std::f64::consts::PI * t).sin() * bend;
-            let x = from.0 + (to.0 - from.0) * eased + nx * arc + (fastrand::f64() - 0.5);
-            let y = from.1 + (to.1 - from.1) * eased + ny * arc + (fastrand::f64() - 0.5);
-            if let Ok(e) = DispatchMouseEventParams::builder().r#type(DispatchMouseEventType::MouseMoved).x(x).y(y).button(MouseButton::None).buttons(0).modifiers(0).build() {
-                let _ = self.page.execute(e).await;
-            }
-            tokio::time::sleep(Duration::from_millis(8 + fastrand::u64(0..10))).await;
-        }
-        *self.mouse.lock().unwrap() = to;
-    }
-
     /// Scrolls the first visible match into the middle of the window and returns its center. `select` also focuses
     /// it and selects its text, for typing over a value.
-    async fn locate(&self, target: &Value, select: bool) -> std::result::Result<(f64, f64), String> {
-        let expression = format!("(() => {{ {LOCATE}; return (() => {{ const el = locate({target}, {select}); if (!el) return null; const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})(); }})()");
-        let at = iso_eval(&self.page, &expression).await;
-        match (at[0].as_f64(), at[1].as_f64()) {
-            (Some(x), Some(y)) => Ok((x, y)),
-            _ => Err(format!("no visible element for {target}")),
-        }
+    async fn locate(&self, target: &Value, select: bool) -> std::result::Result<Point, String> {
+        let at = script(&self.page, &format!("center({target}, {select})")).await;
+        at[0].as_f64().zip(at[1].as_f64()).map(|(x, y)| Point::new(x, y)).ok_or_else(|| format!("no visible element for {target}"))
     }
 
     pub async fn close(self) {
@@ -376,36 +326,30 @@ impl Tab {
     }
 }
 
-/// Like `iso_eval`, but awaits the promise the expression returns.
-pub async fn iso_eval_async(page: &chromey::Page, expression: &str) -> serde_json::Value {
-    eval_in_world(page, expression, true).await
+/// What the actions run in the page, an expression that evaluates to its functions.
+const PAGE: &str = include_str!("page.js");
+
+/// Calls one of the functions in `page.js`, `call` is its name with the arguments as JSON.
+async fn script(page: &chromey::Page, call: &str) -> Value {
+    iso_eval(page, &format!("{}.{call}", PAGE.trim_end())).await
 }
 
 /// The only way this crate reads a page. A fresh isolated world shares the DOM but none of the page's JavaScript,
-/// so page scripts cannot observe or hook the read.
-pub async fn iso_eval(page: &chromey::Page, expression: &str) -> serde_json::Value {
-    eval_in_world(page, expression, false).await
-}
-
-async fn eval_in_world(page: &chromey::Page, expression: &str, await_promise: bool) -> serde_json::Value {
-    let Ok(Some(frame)) = page.mainframe().await else { return serde_json::Value::Null };
-    let Ok(world) = CreateIsolatedWorldParams::builder().frame_id(frame).world_name("w").grant_univeral_access(true).build() else {
-        return serde_json::Value::Null;
+/// so page scripts cannot observe or hook the read. A promise is awaited, null stands for any failure.
+pub async fn iso_eval(page: &chromey::Page, expression: &str) -> Value {
+    let read = async {
+        let world = CreateIsolatedWorldParams::builder().frame_id(page.mainframe().await.ok()??).world_name("w").grant_univeral_access(true).build().ok()?;
+        let world = page.execute(world).await.ok()?.execution_context_id;
+        let eval = EvaluateParams::builder().expression(expression).context_id(world).return_by_value(true).await_promise(true).build().ok()?;
+        page.execute(eval).await.ok()?.result.result.value.clone()
     };
-    let Ok(created) = page.execute(world).await else { return serde_json::Value::Null };
-    let Ok(eval) = EvaluateParams::builder().expression(expression).context_id(created.execution_context_id).return_by_value(true).await_promise(await_promise).build() else {
-        return serde_json::Value::Null;
-    };
-    match page.execute(eval).await {
-        Ok(r) => r.result.result.value.clone().unwrap_or(serde_json::Value::Null),
-        Err(_) => serde_json::Value::Null,
-    }
+    read.await.unwrap_or(Value::Null)
 }
 
 /// A left click as a real mouse reports it: move, press with `buttons: 1`, release with `buttons: 0`.
-pub async fn click(page: &chromey::Page, x: f64, y: f64) {
+pub async fn click(page: &chromey::Page, at: Point) {
     let ev = |t: DispatchMouseEventType, button: MouseButton, buttons: i64| {
-        DispatchMouseEventParams::builder().r#type(t).x(x).y(y).button(button).buttons(buttons).click_count(1).modifiers(0).build()
+        DispatchMouseEventParams::builder().r#type(t).x(at.x).y(at.y).button(button).buttons(buttons).click_count(1).modifiers(0).build()
     };
     for (t, button, buttons, pause) in [
         (DispatchMouseEventType::MouseMoved, MouseButton::None, 0, 80),
@@ -416,19 +360,6 @@ pub async fn click(page: &chromey::Page, x: f64, y: f64) {
             let _ = page.execute(e).await;
         }
         tokio::time::sleep(Duration::from_millis(pause)).await;
-    }
-}
-
-/// The target finder every action shares, evaluated in an isolated world.
-const LOCATE: &str = r#"const shown = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
-const byText = (text) => { const want = text.trim().toLowerCase(); const all = [...document.querySelectorAll('a, button, label, summary, option, li, [role], input[type=submit], input[type=button], span, div, p, h1, h2, h3')].filter(shown); const label = (el) => (el.value && el.tagName === 'INPUT' ? el.value : el.innerText || '').trim().toLowerCase(); return all.find((el) => label(el) === want) || all.filter((el) => label(el).includes(want)).sort((a, b) => label(a).length - label(b).length)[0]; };
-const locate = (target, select) => { for (const t of [].concat(target)) { const el = typeof t !== 'string' ? null : t.startsWith('text=') ? byText(t.slice(5)) : [...document.querySelectorAll(t)].find(shown); if (el) { el.scrollIntoView({ block: 'center', inline: 'center' }); if (select) { el.focus(); if (el.select) el.select(); } return el; } } return null; }"#;
-
-/// An action's isolated world answer, `{ error }` or `{ ok }`.
-fn answer(v: Value) -> std::result::Result<Value, String> {
-    match v.get("error").and_then(Value::as_str) {
-        Some(e) => Err(e.to_string()),
-        None => Ok(v.get("ok").cloned().unwrap_or(Value::Null)),
     }
 }
 
@@ -477,7 +408,7 @@ async fn pass(page: &chromey::Page, deadline: Duration) -> Gate {
             saw_challenge = true;
             if let Some((x, y)) = state.checkbox
                 && last_click.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
-                    click(page, x, y).await;
+                    click(page, Point::new(x, y)).await;
                     clicks += 1;
                     last_click = Some(Instant::now());
                 }

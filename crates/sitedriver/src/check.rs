@@ -47,10 +47,10 @@ pub fn check(m: &Manifest, dir: Option<&Path>) -> Vec<Problem> {
         }
         if let Some(dir) = dir {
             let path = dir.join(&flow.file);
-            match std::fs::read_to_string(&path) {
-                Ok(src) if !exports(&src, name) => out.push(error(&format!("{at}.file"), format!("{} has no export named {name}", flow.file))),
+            match crate::ts::exports(&path) {
+                Ok(names) if !names.contains(name) => out.push(error(&format!("{at}.file"), format!("{} has no export named {name}", flow.file))),
                 Ok(_) => {}
-                Err(_) => out.push(error(&format!("{at}.file"), format!("{} not found", flow.file))),
+                Err(e) => out.push(error(&format!("{at}.file"), format!("{}: {e:#}", flow.file))),
             }
         }
     }
@@ -89,13 +89,6 @@ pub fn check(m: &Manifest, dir: Option<&Path>) -> Vec<Problem> {
         }
     }
     out
-}
-
-/// A text level check until the publish pipeline parses the TypeScript.
-fn exports(src: &str, name: &str) -> bool {
-    [format!("export async function {name}("), format!("export function {name}("), format!("export const {name} ")]
-        .iter()
-        .any(|needle| src.contains(needle.as_str()))
 }
 
 fn is_month(s: &str) -> bool {

@@ -2926,14 +2926,17 @@ name = "sitedriver"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "chrono",
  "clap",
- "encoding_rs",
  "fastrand",
  "htmd",
+ "http",
+ "http-body-util",
  "indexmap",
  "keshvar",
  "oxc",
+ "oxc_ecmascript",
  "quick-xml",
  "regex",
  "reqwest",

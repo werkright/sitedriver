@@ -4,6 +4,7 @@ use crate::journal::{Entry, Journaling};
 use crate::runtime::{self, Browser, Host, Limits, Pacer, Records, Shared};
 use crate::spec::Manifest;
 use anyhow::{Context, Result};
+use base64::prelude::{BASE64_STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -38,7 +39,7 @@ pub struct RunOptions {
     /// Run only the first N tenants.
     #[arg(long)]
     pub limit: Option<usize>,
-    /// Inputs as JSON for flows without tenants.
+    /// Inputs as JSON, the flow then runs once with them, also when the manifest has tenants.
     #[arg(long)]
     pub input: Option<String>,
     /// NDJSON output of an earlier run: its job and keep ids count as known per scope.
@@ -125,11 +126,6 @@ impl Site {
         }))
     }
 
-    /// Runs the flow for one scope, live or (with `replay`) against a journal.
-    pub async fn run(&self, shared: &Rc<Shared>, arg: &Value, known: HashSet<String>, journaling: Journaling) -> Result<runtime::Outcome> {
-        self.run_on(Host::new(shared.clone(), known, journaling), arg).await
-    }
-
     /// Runs the flow on a host the caller keeps, so it can take records while the run goes on.
     pub async fn run_on(&self, host: Rc<Host>, arg: &Value) -> Result<runtime::Outcome> {
         runtime::run(&self.code, &self.flow, arg, host, &self.limits).await
@@ -145,9 +141,10 @@ pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Opt
     };
     let flow = recorded.as_ref().map_or(flow, |r| r.flow.clone());
     let spec = Site::load(&site, &flow)?;
-    let args = match &recorded {
-        Some(r) => vec![("replay".to_string(), r.arg.clone())],
-        None => spec.scopes(tenants.as_deref(), limit, input.as_deref().map(serde_json::from_str).transpose()?.unwrap_or(json!({})))?,
+    let args = match (&recorded, &input) {
+        (Some(r), _) => vec![("replay".to_string(), r.arg.clone())],
+        (None, Some(text)) => vec![("input".to_string(), serde_json::from_str(text)?)],
+        (None, None) => spec.scopes(tenants.as_deref(), limit, json!({}))?,
     };
     let mut known_ids: HashMap<String, HashSet<String>> = HashMap::new();
     if let Some(p) = &known {
@@ -239,7 +236,7 @@ impl runtime::Human for Terminal {
     fn approve<'a>(&'a self, fields: &'a Value, screenshot: Option<&'a str>) -> runtime::LocalFuture<'a, Result<bool, String>> {
         Box::pin(async move {
             eprintln!("\nApprove these values:\n{}", serde_json::to_string_pretty(fields).unwrap_or_default());
-            if let Some(png) = screenshot.and_then(|s| base64_decode(s)) {
+            if let Some(png) = screenshot.and_then(|s| BASE64_STANDARD.decode(s).ok()) {
                 let path = std::env::temp_dir().join(format!("sitedriver-approve-{}.png", std::process::id()));
                 if std::fs::write(&path, png).is_ok() {
                     eprintln!("Screenshot: {}", path.display());
@@ -249,29 +246,6 @@ impl runtime::Human for Terminal {
             Ok(matches!(answer.as_str(), "y" | "Y" | "yes"))
         })
     }
-}
-
-/// Standard base64, for the approval screenshot.
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let table = |c: u8| -> Option<u8> {
-        Some(match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        })
-    };
-    let clean: Vec<u8> = s.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()).collect();
-    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
-    for chunk in clean.chunks(4) {
-        let v: Vec<u8> = chunk.iter().map(|c| table(*c)).collect::<Option<_>>()?;
-        let n = v.iter().fold(0u32, |acc, x| (acc << 6) | u32::from(*x)) << (6 * (4 - v.len()));
-        let bytes = n.to_be_bytes();
-        out.extend_from_slice(&bytes[1..v.len()]);
-    }
-    Some(out)
 }
 
 fn sanitize(s: &str) -> String {
