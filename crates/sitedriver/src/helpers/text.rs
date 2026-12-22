@@ -97,7 +97,8 @@ fn tidy(raw: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut blank = false;
     for line in raw.lines() {
-        let body = ESCAPED.replace_all(&line.split_whitespace().collect::<Vec<_>>().join(" "), "$1").into_owned();
+        let body = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = ESCAPED.replace_all(&AFTER_MARK.replace_all(&body, "$1$2"), "$1").into_owned();
         if body.trim_matches(['#', '-', '*', ' ']).is_empty() {
             blank = true;
             continue;
@@ -114,6 +115,8 @@ fn tidy(raw: &str) -> String {
 }
 
 static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([[:punct:]])").unwrap());
+/// A space inside the end of bold text comes out behind its marks.
+static AFTER_MARK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\w[^\s*]?\*{1,3}) ([,.:;!?](?:\s|$))").unwrap());
 static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ *(?:-|\d+\.) ").unwrap());
 
 static MARKDOWN: LazyLock<htmd::HtmlToMarkdown> = LazyLock::new(|| {
