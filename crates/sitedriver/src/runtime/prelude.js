@@ -67,7 +67,7 @@ const ctx = harden({
     const t = cond && cond.timeout;
     const secs = typeof t === 'string' ? parseInt(t, 10) * (t.endsWith('m') ? 60 : 1) : t;
     try { await call('act', Object.assign({}, cond, { do: 'wait', timeout: secs || 10 })); }
-    catch (e) { const err = new Error('assertion failed: ' + JSON.stringify(cond)); err.name = 'AssertFailed'; throw err; }
+    catch (e) { const err = new Error('assertion failed: ' + JSON.stringify(cond) + (/, the page said: .*$/s.exec(e.message) || [''])[0]); err.name = 'AssertFailed'; throw err; }
   },
   handoff: (opts) => call('handoff', opts || {}),
   approve: (fields, opts) => call('approve', { fields, screenshot: opts && opts.screenshot }),

@@ -8,8 +8,11 @@ mod detect;
 
 use anyhow::{Context, Result};
 use chromey::cdp::browser_protocol::dom::{GetDocumentParams, QuerySelectorParams, SetFileInputFilesParams};
+use chromey::cdp::browser_protocol::emulation::SetFocusEmulationEnabledParams;
 use chromey::cdp::browser_protocol::input::{DispatchKeyEventParams, DispatchKeyEventType, DispatchMouseEventParams, DispatchMouseEventType, MouseButton};
-use chromey::cdp::browser_protocol::page::{CaptureScreenshotFormat, CaptureScreenshotParams, CreateIsolatedWorldParams};
+use chromey::cdp::browser_protocol::page::{
+    CaptureScreenshotFormat, CaptureScreenshotParams, CreateIsolatedWorldParams, DialogType, EventJavascriptDialogOpening, HandleJavaScriptDialogParams,
+};
 use chromey::cdp::browser_protocol::target::{CloseTargetParams, CreateTargetParams};
 use chromey::cdp::js_protocol::runtime::EvaluateParams;
 use chromey::detection::{DetectionOptions, default_executable};
@@ -18,6 +21,7 @@ use futures::StreamExt;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub use detect::Wall;
@@ -175,7 +179,11 @@ impl Browser {
         target.new_window = Some(true);
         let page = self.inner.new_page(target).await?;
         page.move_mouse(Point::new(40.0 + fastrand::f64() * 200.0, 40.0 + fastrand::f64() * 120.0)).await?;
-        Ok(Tab { page })
+        // Menus close when their window loses the focus, and only one window on a screen has it.
+        page.execute(SetFocusEmulationEnabledParams::new(true)).await?;
+        let said = Arc::new(Mutex::new(None));
+        tokio::spawn(answer_dialogs(page.clone(), page.event_listener().await?, said.clone()));
+        Ok(Tab { page, said })
     }
 
     /// Quits a Chrome `launch` started and waits for it, killed it would lose the cookies of its last half minute and
@@ -188,8 +196,18 @@ impl Browser {
     }
 }
 
+/// A page stands still until its dialog is answered. Alerts and leaving the page are confirmed, a question is not.
+async fn answer_dialogs(page: chromey::Page, mut dialogs: chromey::listeners::EventStream<EventJavascriptDialogOpening>, said: Arc<Mutex<Option<String>>>) {
+    while let Some(dialog) = dialogs.next().await {
+        let _ = page.execute(HandleJavaScriptDialogParams::new(matches!(dialog.r#type, DialogType::Alert | DialogType::Beforeunload))).await;
+        *said.lock().unwrap_or_else(PoisonError::into_inner) = Some(dialog.message.clone());
+    }
+}
+
 pub struct Tab {
     page: chromey::Page,
+    /// The text of the page's last dialog.
+    said: Arc<Mutex<Option<String>>>,
 }
 
 impl Tab {
@@ -301,7 +319,8 @@ impl Tab {
                     }
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                Err(format!("waited {}s for {}", timeout.as_secs(), action))
+                let said = self.said.lock().unwrap_or_else(PoisonError::into_inner).take();
+                Err(format!("waited {}s for {action}{}", timeout.as_secs(), said.map(|s| format!(", the page said: {s}")).unwrap_or_default()))
             }
             "read" => Ok(script(page, "read()").await),
             "eval" => {
