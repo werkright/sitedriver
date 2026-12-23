@@ -2,6 +2,7 @@
 
 use regex::Regex;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 /// Html to text that keeps paragraphs and lists, for rendering with pre-line.
@@ -79,8 +80,23 @@ pub fn markdown(input: &str) -> String {
     let markup = if encoded { decode(input) } else { input.to_string() };
     // Feeds mix plain text into markup, a line break between two words is meant as one.
     let markup = BREAK.replace_all(&markup, |c: &regex::Captures| if c.get(1).is_some() { c[0].to_string() } else { "<br>".repeat(c[0].matches('\n').count()) });
-    tidy(&MARKDOWN.convert(markup.as_ref()).unwrap_or_default())
+    typed_markup(tidy(&MARKDOWN.convert(markup.as_ref()).unwrap_or_default()))
 }
+
+/// Takes out markup somebody typed as text into the editor: tags that are closed again and lines of nothing but CSS.
+fn typed_markup(text: String) -> String {
+    if !text.contains("</") && !text.contains('{') {
+        return text;
+    }
+    let closed: HashSet<String> = TYPED_TAG.captures_iter(&text).filter(|c| !c[1].is_empty()).map(|c| c[2].to_lowercase()).collect();
+    let bare = TYPED_TAG.replace_all(&text, |c: &regex::Captures| if closed.contains(&c[2].to_lowercase()) { String::new() } else { c[0].to_string() });
+    let kept = bare.lines().filter(|line| !CSS_LINE.is_match(line)).collect::<Vec<_>>().join("\n");
+    GAP.replace_all(&kept, "\n\n").trim().to_string()
+}
+
+static TYPED_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)<(/?)(h[1-6]|p|div|span|ul|ol|li|b|strong|i|em|u|font|table|tbody|tr|td|a)(?:\s+[a-z-]+=(?:"[^"]*"|'[^']*'))*\s*>"#).unwrap());
+static CSS_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:[\w\s.,#:>*-]+\{(?:\s*[a-z-]+\s*:[^{};]+;?)+\s*\}\s*)+$").unwrap());
+static GAP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
 
 /// A tag, a block's with the space around it, or else a line break in the text.
 static BREAK: LazyLock<Regex> =
