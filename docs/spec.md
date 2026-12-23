@@ -48,7 +48,7 @@ tenants:                      # run the flow once per tenant
 
 limits:
   requests_per_minute: 40     # done: every live request and page load of all runs waits its turn
-  run_seconds: 600            # done: wall clock budget of one run, 120 when missing
+  run_seconds: 600            # done: wall clock budget of one run, 120 when missing, stands still while a person is asked
   memory_mb: 256              # done: sandbox memory of one run, 256 when missing
 
 flows:

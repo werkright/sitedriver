@@ -199,7 +199,11 @@ pub struct Host {
     main_world: Cell<bool>,
     /// Approval tokens and whether their final step ran.
     approvals: RefCell<std::collections::HashMap<String, bool>>,
+    /// When the run is out of time, in milliseconds since the epoch, `STOPPED` while a person is asked.
+    deadline_ms: Arc<AtomicU64>,
 }
+
+const STOPPED: u64 = u64::MAX;
 
 impl Host {
     /// The records emitted since the last take. An app can take them while the flow still runs, to store a long
@@ -218,6 +222,7 @@ impl Host {
             dry_run: Cell::new(false),
             main_world: Cell::new(false),
             approvals: RefCell::default(),
+            deadline_ms: Arc::new(AtomicU64::new(STOPPED)),
         })
     }
 
@@ -236,6 +241,17 @@ impl Host {
 
     fn human(&self, kind: &str) -> Result<Rc<dyn Human>, Failure> {
         self.human.borrow().clone().ok_or_else(|| Failure::new(kind, "this host has no person to ask, ctx.handoff and ctx.approve are unavailable"))
+    }
+
+    /// Waits for a person with the run's clock stopped, reading an approval takes as long as it takes.
+    async fn off_the_clock<T>(&self, asked: impl Future<Output = T>) -> T {
+        let deadline = self.deadline_ms.swap(STOPPED, Ordering::Relaxed);
+        let left = deadline.saturating_sub(now_ms());
+        let answer = asked.await;
+        if deadline != STOPPED {
+            self.deadline_ms.store(now_ms() + left, Ordering::Relaxed);
+        }
+        answer
     }
 
     /// The host calls a flow awaits.
@@ -331,7 +347,7 @@ impl Host {
         let message = args["message"].as_str().unwrap_or_default().to_string();
         let timeout = Duration::from_secs(args["timeout"].as_u64().unwrap_or(600));
         let live = async {
-            self.human("HandoffFailed")?.handoff(&kind, &message, timeout).await.map_err(|e| Failure::new("HandoffFailed", e))?;
+            self.off_the_clock(self.human("HandoffFailed")?.handoff(&kind, &message, timeout)).await.map_err(|e| Failure::new("HandoffFailed", e))?;
             Ok(Value::Null)
         };
         self.recorded("handoff", args, live).await
@@ -347,7 +363,7 @@ impl Host {
             {
                 shot = b.act(&json!({ "do": "screenshot" })).await.ok().and_then(|v| v.as_str().map(str::to_string));
             }
-            match self.human("NotApproved")?.approve(fields, shot.as_deref()).await {
+            match self.off_the_clock(self.human("NotApproved")?.approve(fields, shot.as_deref())).await {
                 Ok(true) => Ok(json!(format!("approval-{:016x}-{:016x}", fastrand::u64(..), fastrand::u64(..)))),
                 Ok(false) => Err(Failure::new("NotApproved", "the person did not approve")),
                 Err(e) => Err(Failure::new("NotApproved", e)),
@@ -529,7 +545,8 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
     let rt = AsyncRuntime::new()?;
     rt.set_memory_limit(limits.memory_bytes).await;
     rt.set_max_stack_size(1 << 20).await;
-    let deadline_ms = Arc::new(AtomicU64::new(now_ms() + limits.time.as_millis() as u64));
+    let deadline_ms = host.deadline_ms.clone();
+    deadline_ms.store(now_ms() + limits.time.as_millis() as u64, Ordering::Relaxed);
     let deadline = deadline_ms.clone();
     rt.set_interrupt_handler(Some(Box::new(move || now_ms() > deadline.load(Ordering::Relaxed)))).await;
     let context = AsyncContext::full(&rt).await?;
@@ -561,7 +578,16 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
         Ok::<String, anyhow::Error>(out)
     });
     let timeout = || Failure::new("Timeout", format!("flow exceeded {:?}", limits.time));
-    let result = match tokio::time::timeout(limits.time, run).await {
+    let mut run = std::pin::pin!(run);
+    // The deadline moves while a person is asked, so it is looked at again and again.
+    let ended = loop {
+        let left = deadline_ms.load(Ordering::Relaxed).saturating_sub(now_ms());
+        match tokio::time::timeout(Duration::from_millis(left.min(1000)), &mut run).await {
+            Err(_) if now_ms() < deadline_ms.load(Ordering::Relaxed) => {}
+            ended => break ended,
+        }
+    };
+    let result = match ended {
         // Whatever the flow still waits for is dropped with the runtime.
         Err(_) => Err(timeout()),
         Ok(ended) => {
