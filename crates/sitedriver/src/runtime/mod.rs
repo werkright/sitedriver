@@ -297,6 +297,8 @@ impl Host {
             "workplace_text" => json!(place::workplace_text(&text(&args))),
             "date" => json!(dates::date(&args)),
             "month" => json!(dates::month(&args)),
+            "btoa" => json!(text::btoa(&text(&args)).map_err(|e| Failure::new("TypeError", e))?),
+            "atob" => json!(text::atob(&text(&args)).map_err(|e| Failure::new("TypeError", e))?),
             "pay" => pay::pay(&args["min"], &args["max"], &args["currency"], &args["period"]),
             "pay_text" => pay::pay_text(&text(&args["text"]), args["period"].as_str()),
             _ => return Err(Failure::new("TypeError", format!("no host call {name}"))),

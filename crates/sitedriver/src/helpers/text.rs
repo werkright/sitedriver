@@ -1,5 +1,6 @@
 //! Html to text and to Markdown, and reading values out of a page: a script's JSON state, elements by selector.
 
+use base64::prelude::{BASE64_STANDARD, BASE64_STANDARD_NO_PAD, Engine};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -197,4 +198,17 @@ pub fn select(html: &str, css: &str) -> Result<Vec<Value>, String> {
             json!({ "text": text, "raw": el.text().collect::<String>(), "html": el.inner_html(), "attrs": attrs })
         })
         .collect())
+}
+
+/// The global `btoa`: one byte per character, anything above U+00FF is an error as in a browser.
+pub fn btoa(s: &str) -> Result<String, String> {
+    let bytes = s.chars().map(|c| u8::try_from(u32::from(c))).collect::<Result<Vec<_>, _>>().map_err(|_| "btoa takes characters up to U+00FF")?;
+    Ok(BASE64_STANDARD.encode(bytes))
+}
+
+/// The global `atob`: one character per byte, whitespace and missing padding are fine as in a browser.
+pub fn atob(s: &str) -> Result<String, String> {
+    let kept: String = s.split_ascii_whitespace().collect();
+    let bytes = BASE64_STANDARD_NO_PAD.decode(kept.trim_end_matches('=')).map_err(|e| format!("atob: {e}"))?;
+    Ok(bytes.into_iter().map(char::from).collect())
 }

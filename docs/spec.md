@@ -76,7 +76,7 @@ A manifest without flows is allowed (a site you only keep notes on), `check` war
 
 ## Flows
 
-A flow is an exported async function. The engine calls it with `ctx` and the tenant or the inputs. The sandbox is standard JavaScript minus what would make a replay differ: no `fetch`, no timers, no `Math.random`, and `Date.now()` and `new Date()` without arguments throw. `Date.parse`, `new Date(value)`, `Date.UTC` and `toISOString` work, the current time is `await ctx.now()` (epoch ms, journaled). `Intl` is not available. sitedriver strips the types with oxc and turns top level `export`s into CommonJS, so a flow is one file without imports.
+A flow is an exported async function. The engine calls it with `ctx` and the tenant or the inputs. The sandbox is standard JavaScript minus what would make a replay differ: no `fetch`, no timers, no `Math.random`, and `Date.now()` and `new Date()` without arguments throw. `Date.parse`, `new Date(value)`, `Date.UTC` and `toISOString` work, the current time is `await ctx.now()` (epoch ms, journaled). `Intl` is not available. `btoa` and `atob` are there. sitedriver strips the types with oxc and turns top level `export`s into CommonJS. A flow may import functions and constants by name from other TypeScript files through a relative path (`import { tidy } from "../../lib/text"`), `sitedriver js` bundles them into one file that runs alone. `types/ctx.d.ts` declares `ctx` for the editor and `tsc`.
 
 ```ts
 export async function collect(ctx: Ctx, tenant: Tenant) {
@@ -109,9 +109,10 @@ Browser (done)
 
 Human and safety (done)
 
+- Every `timeout` is a number of seconds or a text like `"30s"` and `"10m"`.
 - `handoff({ kind: "sign_in" | "password" | "otp" | "captcha" | "consent", message, timeout })` pauses for a person (the app's `Human`, the CLI asks on the terminal).
 - `approve(fields, { screenshot: true })` shows the exact values with a screenshot and returns a token. `final(token, action)` runs the irreversible step only with an unused token from `approve`, once. `--dry-run` stops there, the approved values are in the journal. The flow author puts the irreversible click inside `final`.
-- `assert({ css, text, url, gone, timeout })` fails the run as `AssertFailed` when the page does not get there in time (`timeout` in seconds or `"30s"`).
+- `assert({ css, text, url, gone, timeout })` fails the run as `AssertFailed` when the page does not get there in time.
 
 Records (done)
 
