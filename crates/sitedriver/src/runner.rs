@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// A recorded run: enough to replay it offline.
@@ -57,6 +59,20 @@ pub struct RunOptions {
     /// Run live up to the flow's final step and stop there, the approved values are in the journal.
     #[arg(long)]
     pub dry_run: bool,
+    /// Test server (`127.0.0.1:8443`) that answers every `ctx.http` request in place of the site, with any certificate and
+    /// without pacing. A browser reached over `SITEDRIVER_CDP_URL` is pointed there with its own `--host-resolver-rules`.
+    #[arg(long)]
+    pub server: Option<SocketAddr>,
+}
+
+/// Leads every host to the test server.
+struct Everywhere(SocketAddr);
+
+impl reqwest::dns::Resolve for Everywhere {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let to: reqwest::dns::Addrs = Box::new(std::iter::once(self.0));
+        Box::pin(std::future::ready(Ok(to)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -74,6 +90,7 @@ pub struct Site {
     pub flow: String,
     code: String,
     limits: Limits,
+    server: Option<SocketAddr>,
 }
 
 impl Site {
@@ -89,7 +106,7 @@ impl Site {
         if let Some(mb) = manifest.limits.as_ref().and_then(|l| l.memory_mb) {
             limits.memory_bytes = (mb as usize) << 20;
         }
-        Ok(Self { manifest, dir, flow: flow.to_string(), code, limits })
+        Ok(Self { manifest, dir, flow: flow.to_string(), code, limits, server: None })
     }
 
     /// One `(scope, argument)` per tenant when the manifest has tenants, else one run named `input` with `input`.
@@ -109,8 +126,12 @@ impl Site {
     /// The client, pacing, record rules, browser and auth every run of this site shares.
     pub fn shared(&self, records: Rc<dyn Records>, browser: Option<Rc<dyn Browser>>) -> Result<Rc<Shared>> {
         let mut builder = reqwest::Client::builder().user_agent(USER_AGENT).timeout(std::time::Duration::from_secs(30)).gzip(true);
+        let mut pace = self.manifest.limits.as_ref().and_then(|l| l.requests_per_minute);
         // A site behind a country check runs through its named exit, never directly when the exit is missing.
-        if let Some(exit) = self.manifest.network.as_ref().and_then(|n| n.exit.as_deref()) {
+        if let Some(server) = self.server {
+            builder = builder.no_proxy().dns_resolver(Arc::new(Everywhere(server))).tls_danger_accept_invalid_certs(true);
+            pace = None;
+        } else if let Some(exit) = self.manifest.network.as_ref().and_then(|n| n.exit.as_deref()) {
             let var = format!("SITEDRIVER_EXIT_{}", exit.to_uppercase());
             let proxy = std::env::var(&var).with_context(|| format!("the site needs the exit {exit}, set {var}"))?;
             builder = builder.proxy(reqwest::Proxy::all(&proxy).with_context(|| format!("{var} is no proxy URL"))?);
@@ -118,7 +139,7 @@ impl Site {
         let client = builder.build()?;
         Ok(Rc::new(Shared {
             client,
-            pacer: Pacer::new(self.manifest.limits.as_ref().and_then(|l| l.requests_per_minute)),
+            pacer: Pacer::new(pace),
             base_url: self.manifest.urls.get("home").cloned(),
             records,
             browser,
@@ -134,13 +155,14 @@ impl Site {
 
 /// Runs a flow once per tenant (or once with the inputs, or as a replay), writes records as NDJSON and journals.
 pub async fn run(opts: &RunOptions, records_rules: Rc<dyn Records>, browser: Option<Rc<dyn Browser>>) -> Result<Summary> {
-    let RunOptions { site, flow, tenants, limit, input, known, out, journal: journal_dir, replay, dry_run } = opts.clone();
+    let RunOptions { site, flow, tenants, limit, input, known, out, journal: journal_dir, replay, dry_run, server } = opts.clone();
     let recorded: Option<JournalFile> = match &replay {
         Some(p) => Some(serde_json::from_str(&std::fs::read_to_string(p).with_context(|| p.display().to_string())?)?),
         None => None,
     };
     let flow = recorded.as_ref().map_or(flow, |r| r.flow.clone());
-    let spec = Site::load(&site, &flow)?;
+    let mut spec = Site::load(&site, &flow)?;
+    spec.server = server;
     let args = match (&recorded, &input) {
         (Some(r), _) => vec![("replay".to_string(), r.arg.clone())],
         (None, Some(text)) => vec![("input".to_string(), serde_json::from_str(text)?)],

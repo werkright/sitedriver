@@ -142,6 +142,7 @@ Pure helpers (done)
 
 Every `ctx` call with an effect appends an entry `{ seq, call, args, result, ms }`. A journal file is `{ flow, arg, entries }`, so it replays alone.
 
+- **Test server** (done). `sitedriver run --server 127.0.0.1:8443` sends every `ctx.http` request to that address whatever its host, takes any certificate and does not pace. With a Chrome started with `--host-resolver-rules="MAP * 127.0.0.1:8443" --ignore-certificate-errors` and named in `SITEDRIVER_CDP_URL`, a whole flow runs against a local copy of the site, without the internet and without a change to the flow.
 - **Replay** (done) runs the flow against a journal without network or browser. Each call must match the next entry including its arguments, a call with no entry is refused. Emitted records are compared too, as stored after the app's `Records` rules, so a parser change that alters output fails the replay while a cleanup that only drops coercions the rules already do passes.
 - **Dry run** (`--dry-run`) runs live and stops at `final`.
 - **Health checks** (planned) run the manifest's `health` flows on a schedule, retry only network errors, and tell flaky from broken.
