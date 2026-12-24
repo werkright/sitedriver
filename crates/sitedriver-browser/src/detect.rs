@@ -11,6 +11,8 @@ pub enum Wall {
     Imperva,
     Recaptcha,
     Hcaptcha,
+    /// Cloudflare, CloudFront or Akamai turn this browser away, there is nothing to pass.
+    Blocked,
 }
 
 pub struct State {
@@ -33,6 +35,11 @@ const PROBE: &str = r##"(() => {
   // The whole page: a challenge page can be over 300 KB with its setup script near the end.
   const head = document.documentElement ? document.documentElement.innerHTML : "";
   const q = (s) => document.querySelector(s);
+  // A page with a captcha in its form keeps the frame of the challenge ready, hidden or far outside the window.
+  const seen = (s) => [...document.querySelectorAll(s)].some((e) => {
+    const r = e.getBoundingClientRect();
+    return r.width > 10 && r.height > 10 && r.bottom > 0 && r.right > 0 && getComputedStyle(e).visibility !== "hidden";
+  });
   let checkbox = null;
   const input = q('input[name="cf-turnstile-response"], input[id^="cf-chl-widget"]');
   if (input && !(input.value || "").length) {
@@ -54,8 +61,9 @@ const PROBE: &str = r##"(() => {
   else if (held && /captcha-delivery\.com/.test(head)) wall = "data_dome";
   else if (q("#px-captcha") || (held && /px-captcha/i.test(head))) wall = "perimeter_x";
   else if (held && /_Incapsula_Resource/i.test(head)) wall = "imperva";
-  else if (!cloudflare && held && q('iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/enterprise/bframe"]')) wall = "recaptcha";
-  else if (!cloudflare && held && q('iframe[src*="hcaptcha.com"][src*="challenge"]')) wall = "hcaptcha";
+  else if (!cloudflare && held && seen('iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/enterprise/bframe"]')) wall = "recaptcha";
+  else if (!cloudflare && held && seen('iframe[src*="hcaptcha.com"][src*="challenge"]')) wall = "hcaptcha";
+  else if (held && (q('[data-translate="block_headline"]') || /\b403 ERROR\b[\s\S]*request (blocked|could not be satisfied)/i.test(text) || /^Access Denied[\s\S]*errors\.edgesuite\.net/i.test(text))) wall = "blocked";
   const netError = document.body && document.body.classList.contains("neterror")
     ? ((text.match(/ERR_[A-Z0-9_]+/) || [])[0] || "ERR_UNKNOWN") : null;
   return { ready: document.readyState === "complete", challenge: cloudflare || akamai, checkbox, wall, netError };

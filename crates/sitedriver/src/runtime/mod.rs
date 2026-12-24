@@ -441,6 +441,7 @@ impl Host {
         let gate = &page["gate"];
         match gate["kind"].as_str() {
             Some("failed") => Err(Failure::new("Blocked", format!("{url}: the challenge was not passed"))),
+            Some("walled") if gate["wall"] == "blocked" => Err(Failure::new("Blocked", format!("{url}: the site turns this browser away"))),
             Some("walled") => Err(Failure::new("Blocked", format!("{url}: {} wall", gate["wall"].as_str().unwrap_or("unknown")))),
             Some("unreachable") => Err(Failure::new("NetworkError", format!("{url}: {}", gate["code"].as_str().unwrap_or_default()))),
             _ => Ok(page),
