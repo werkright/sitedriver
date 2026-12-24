@@ -114,6 +114,7 @@ fn tidy(raw: &str) -> String {
     let mut blank = false;
     for line in raw.lines() {
         let body = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let body = single_bold(&body);
         let body = ESCAPED.replace_all(&AFTER_MARK.replace_all(&body, "$1$2"), "$1").into_owned();
         if body.trim_matches(['#', '-', '*', ' ']).is_empty() {
             blank = true;
@@ -128,6 +129,32 @@ fn tidy(raw: &str) -> String {
         blank = false;
     }
     out.join("\n")
+}
+
+/// Bold inside bold gets its marks twice, and between two bold parts next to each other stand the end of one and the start of
+/// the next. Stars of the text itself are still escaped here.
+fn single_bold(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut depth = 0;
+    let mut rest = line;
+    while let Some(at) = rest.find('*') {
+        let run = rest[at..].bytes().take_while(|b| *b == b'*').count();
+        let escaped = rest[..at].ends_with('\\');
+        out.push_str(&rest[..at]);
+        let (marks, now) = match (run, depth) {
+            _ if escaped => (run, depth),
+            (4, 1) => (0, 1),
+            (4, 0) => (2, 2),
+            (4, _) => (2, 0),
+            (2, 2) => (0, 1),
+            (2, _) => (2, 1 - depth),
+            _ => (run, depth),
+        };
+        out.push_str(&rest[at..at + marks]);
+        depth = now;
+        rest = &rest[at + run..];
+    }
+    out + rest
 }
 
 static ESCAPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([[:punct:]])").unwrap());
