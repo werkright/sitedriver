@@ -111,7 +111,7 @@ Human and safety (done)
 
 - Every `timeout` is a number of seconds or a text like `"30s"` and `"10m"`.
 - `handoff({ kind: "sign_in" | "password" | "otp" | "captcha" | "consent", message, timeout })` pauses for a person (the app's `Human`, the CLI asks on the terminal).
-- `approve(fields, { screenshot: true })` shows the exact values with a screenshot and returns a token. `final(token, action)` runs the irreversible step only with an unused token from `approve`, once. `--dry-run` stops there, the approved values are in the journal. The flow author puts the irreversible click inside `final`.
+- `approve(fields, { screenshot: true })` shows the exact values with a screenshot and returns a token. Before it asks, every file of the input's `files` (one path per line) has to be there and hold something. `final(token, action)` runs the irreversible step only with an unused token from `approve`, once. `--dry-run` stops there, the approved values are in the journal. The flow author puts the irreversible click inside `final`.
 - `assert({ css, text, url, gone, timeout })` fails the run as `AssertFailed` when the page does not get there in time.
 
 Records (done)

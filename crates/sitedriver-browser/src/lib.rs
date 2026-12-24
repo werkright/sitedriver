@@ -321,7 +321,16 @@ impl Tab {
                 let said = self.said.lock().unwrap_or_else(PoisonError::into_inner).take();
                 Err(format!("waited {}s for {action}{}", timeout.as_secs(), said.map(|s| format!(", the page said: {s}")).unwrap_or_default()))
             }
-            "read" => Ok(script(page, "read()").await),
+            "read" => {
+                let started = Instant::now();
+                loop {
+                    let read = script(page, "read()").await;
+                    if !read.is_null() || started.elapsed() > CHANGING {
+                        return Ok(read);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
             "eval" => {
                 let code = action["code"].as_str().unwrap_or_default();
                 if action["world"].as_str() == Some("main") {
@@ -364,15 +373,30 @@ async fn script(page: &chromey::Page, call: &str) -> Value {
 }
 
 /// The only way this crate reads a page. A fresh isolated world shares the DOM but none of the page's JavaScript,
-/// so page scripts cannot observe or hook the read. A promise is awaited, null stands for any failure.
+/// so page scripts cannot observe or hook the read. A promise is awaited, null stands for any failure. While the
+/// page changes the expression may find no document to run in, then it runs in the next one. One that may have run
+/// already never runs again, it can hold a click.
 pub async fn iso_eval(page: &chromey::Page, expression: &str) -> Value {
-    let read = async {
-        let world = CreateIsolatedWorldParams::builder().frame_id(page.mainframe().await.ok()??).world_name("w").grant_univeral_access(true).build().ok()?;
-        let world = page.execute(world).await.ok()?.execution_context_id;
-        let eval = EvaluateParams::builder().expression(expression).context_id(world).return_by_value(true).await_promise(true).build().ok()?;
-        page.execute(eval).await.ok()?.result.result.value.clone()
-    };
-    read.await.unwrap_or(Value::Null)
+    let started = Instant::now();
+    loop {
+        match iso_once(page, expression).await {
+            Ok(value) => return value,
+            Err(ran) if ran || started.elapsed() > CHANGING => return Value::Null,
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// How long a read waits for the next document while the page changes.
+const CHANGING: Duration = Duration::from_secs(5);
+
+/// The error says whether the expression may have run.
+async fn iso_once(page: &chromey::Page, expression: &str) -> std::result::Result<Value, bool> {
+    let world = CreateIsolatedWorldParams::builder().frame_id(page.mainframe().await.ok().flatten().ok_or(false)?).world_name("w").grant_univeral_access(true);
+    let world = page.execute(world.build().map_err(|_| true)?).await.map_err(|_| false)?.execution_context_id;
+    let eval = EvaluateParams::builder().expression(expression).context_id(world).return_by_value(true).await_promise(true).build().map_err(|_| true)?;
+    let answer = page.execute(eval).await.map_err(|e| !e.to_string().contains("Cannot find context"))?;
+    Ok(answer.result.result.value.clone().unwrap_or(Value::Null))
 }
 
 /// The element an expression finds, as a handle for the DOM commands.

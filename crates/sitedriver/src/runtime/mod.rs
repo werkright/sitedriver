@@ -197,6 +197,8 @@ pub struct Host {
     dry_run: Cell<bool>,
     /// The flow may evaluate code in the page's own world (`main_world: true` in its declaration).
     main_world: Cell<bool>,
+    /// The files a person handed over, the input's `files`, one path per line.
+    files: RefCell<Vec<(String, String)>>,
     /// Approval tokens and whether their final step ran.
     approvals: RefCell<std::collections::HashMap<String, bool>>,
     /// When the run is out of time, in milliseconds since the epoch, `STOPPED` while a person is asked.
@@ -221,6 +223,7 @@ impl Host {
             human: RefCell::default(),
             dry_run: Cell::new(false),
             main_world: Cell::new(false),
+            files: RefCell::default(),
             approvals: RefCell::default(),
             deadline_ms: Arc::new(AtomicU64::new(STOPPED)),
         })
@@ -355,10 +358,21 @@ impl Host {
         self.recorded("handoff", args, live).await
     }
 
+    /// The first file that is missing, empty or not to be read. Asked before the approval, a page notices it only after.
+    fn unreadable(&self) -> Option<Failure> {
+        let fits = |path: &str| std::fs::File::open(path).and_then(|f| f.metadata()).is_ok_and(|m| m.is_file() && m.len() > 0);
+        let files = self.files.borrow();
+        let (id, _) = files.iter().find(|(_, path)| !fits(path))?;
+        Some(Failure::new("Error", format!("the file for {id} is empty or cannot be read")))
+    }
+
     /// Shows the values, returns a token bound to them when the person approves.
     async fn approve(&self, args: Value) -> Answer {
         let fields = &args["fields"];
         let live = async {
+            if let Some(failure) = self.unreadable() {
+                return Err(failure);
+            }
             let mut shot = args["screenshot"].as_str().map(str::to_string);
             if args["screenshot"] == true
                 && let Ok(b) = self.shared.browser()
@@ -553,6 +567,10 @@ pub async fn run(code: &str, flow: &str, arg: &Value, host: Rc<Host>, limits: &L
     rt.set_interrupt_handler(Some(Box::new(move || now_ms() > deadline.load(Ordering::Relaxed)))).await;
     let context = AsyncContext::full(&rt).await?;
 
+    *host.files.borrow_mut() = arg["files"].as_object().into_iter().flatten()
+        .flat_map(|(id, paths)| paths.as_str().unwrap_or_default().lines().map(|p| (id.clone(), p.trim().to_string())))
+        .filter(|(_, path)| !path.is_empty())
+        .collect();
     let code = code.to_string();
     let flow = flow.to_string();
     let arg = arg.to_string();

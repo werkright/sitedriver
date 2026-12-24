@@ -40,14 +40,14 @@
       el.value = value;
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
-      return el.value === value ? 'set' : 'a ' + el.type + ' field does not take ' + value;
+      return el.value === value ? 'set' : 'the ' + el.type + ' field does not take the value';
     },
     choose: (target, want) => {
       const el = locate(target);
       if (!el) return 'no element';
       if (el.tagName !== 'SELECT') return 'not a select';
       const o = [...el.options].find((o) => o.value === want) || [...el.options].find((o) => o.textContent.trim() === want);
-      if (!o) return 'no option ' + want;
+      if (!o) return 'no option with this text or value';
       el.value = o.value;
       el.dispatchEvent(new Event('input', { bubbles: true }));
       el.dispatchEvent(new Event('change', { bubbles: true }));
