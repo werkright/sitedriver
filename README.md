@@ -52,7 +52,7 @@ Planned: health checks, OAuth client credentials and login flows as auth, `cooki
 | `SITEDRIVER_DISPLAY` | `:99` |
 | `SITEDRIVER_LANG` | `de-DE` |
 | `SITEDRIVER_CHROME_ARGS` | none, extra flags separated by spaces (`--no-sandbox` inside a container) |
-| `SITEDRIVER_DEBUG_PORT` | none, opens DevTools on that port so a person can sign in once |
+| `SITEDRIVER_DEBUG_PORT` | none, opens DevTools on that port so a person can sign in once. Without it Chrome is driven over a pipe and no port is open |
 | `SITEDRIVER_CDP_URL` | none, connect to a running browser instead of launching one |
 
 For servers there is a browser image, `ghcr.io/werkright/sitedriver-chrome` (`docker/chrome`): headed Chrome on Xvfb, the profile on the `/profile` volume, DevTools on port 9223 of the container network. Point `SITEDRIVER_CDP_URL=http://<container>:9223` at it and the app container needs no browser.

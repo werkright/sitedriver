@@ -2958,10 +2958,14 @@ dependencies = [
  "chromey",
  "fastrand",
  "futures",
+ "getrandom 0.4.4",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

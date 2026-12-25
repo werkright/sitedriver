@@ -5,6 +5,7 @@
 //! and clicks are three raw mouse events with `buttons` set, the way a real mouse reports them.
 
 mod detect;
+mod pipe;
 
 use anyhow::{Context, Result};
 use chromey::cdp::browser_protocol::dom::SetFileInputFilesParams;
@@ -103,8 +104,16 @@ pub struct Visit {
 pub struct Browser {
     inner: chromey::Browser,
     handler: tokio::task::JoinHandle<()>,
-    /// Started by `launch`, not somebody else's browser reached over CDP.
-    launched: bool,
+    chrome: Chrome,
+}
+
+enum Chrome {
+    /// Started here and driven over a pipe.
+    Piped(std::process::Child),
+    /// Started here with a DevTools port, for a person who drives the window too.
+    Port,
+    /// Somebody else's browser reached over CDP.
+    Foreign,
 }
 
 /// Flags of a normal Chrome. chromey's defaults add `--enable-automation`, `--disable-ipc-flooding-protection` and
@@ -131,33 +140,42 @@ impl Browser {
         for lock in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
             let _ = std::fs::remove_file(cfg.profile_dir.join(lock));
         }
-        let mut b = chromey::BrowserConfig::builder()
+        let mut args: Vec<String> = ARGS.iter().map(|a| a.to_string()).collect();
+        args.push(format!("--lang={}", cfg.lang));
+        args.extend(cfg.proxy.iter().map(|p| format!("--proxy-server={p}")));
+        args.extend(cfg.extra_args.iter().cloned());
+        let Some(port) = cfg.debug_port else {
+            args.push(format!("--user-data-dir={}", cfg.profile_dir.display()));
+            args.push(format!("--window-size={},{}", cfg.window.0, cfg.window.1));
+            let (mut child, url) = pipe::launch(&cfg.chrome, &args, &cfg.display).await?;
+            let config = chromey::handler::HandlerConfig { viewport: None, ..Default::default() };
+            return match chromey::Browser::connect_with_config(url, config).await {
+                Ok((inner, handler)) => Ok(Self::driven(inner, handler, Chrome::Piped(child))),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    Err(e).context("connect to the launched Chrome")
+                }
+            };
+        };
+        let config = chromey::BrowserConfig::builder()
             .chrome_executable(&cfg.chrome)
             .user_data_dir(&cfg.profile_dir)
             .disable_default_args()
-            .args(ARGS.iter().copied())
-            .arg(format!("--lang={}", cfg.lang))
+            .args(args)
             .headless_mode(chromey::browser::HeadlessMode::False)
             .window_size(cfg.window.0, cfg.window.1)
             .viewport(None)
-            .env("DISPLAY", cfg.display.clone());
-        if let Some(p) = &cfg.proxy {
-            b = b.arg(format!("--proxy-server={p}"));
-        }
-        for a in &cfg.extra_args {
-            b = b.arg(a.clone());
-        }
-        if let Some(port) = cfg.debug_port {
-            b = b.port(port);
-        }
-        let (inner, handler) = chromey::Browser::launch(b.build().map_err(anyhow::Error::msg)?).await.context("launch chrome")?;
-        Ok(Self::driven(inner, handler, true))
+            .env("DISPLAY", cfg.display.clone())
+            .port(port);
+        let (inner, handler) = chromey::Browser::launch(config.build().map_err(anyhow::Error::msg)?).await.context("launch chrome")?;
+        Ok(Self::driven(inner, handler, Chrome::Port))
     }
 
     /// chromey answers nothing until something polls its handler.
-    fn driven(inner: chromey::Browser, handler: chromey::Handler, launched: bool) -> Self {
+    fn driven(inner: chromey::Browser, handler: chromey::Handler, chrome: Chrome) -> Self {
         let handler = tokio::spawn(handler.take_while(|ev| std::future::ready(ev.is_ok())).for_each(|_| std::future::ready(())));
-        Self { inner, handler, launched }
+        Self { inner, handler, chrome }
     }
 
     /// Chrome answers DevTools only for an IP or localhost in the Host header, so the host is resolved to an IP.
@@ -168,7 +186,7 @@ impl Browser {
         let port = parsed.port_or_known_default().unwrap_or(9222);
         let addr = tokio::net::lookup_host((host, port)).await?.next().with_context(|| format!("cannot resolve {host}"))?;
         let (inner, handler) = chromey::Browser::connect(format!("http://{addr}")).await.context("connect to the browser")?;
-        Ok(Self::driven(inner, handler, false))
+        Ok(Self::driven(inner, handler, Chrome::Foreign))
     }
 
     /// One tab for a flow run. It stays open between calls, so cookies and a passed challenge carry over.
@@ -189,10 +207,33 @@ impl Browser {
     /// Quits a Chrome `launch` started and waits for it, killed it would lose the cookies of its last half minute and
     /// with them a sign in. A browser reached with `SITEDRIVER_CDP_URL` keeps running, only the connection ends.
     pub async fn close(mut self) {
-        if self.launched && self.inner.close().await.is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), self.inner.wait()).await;
+        const QUIT: Duration = Duration::from_secs(10);
+        match &mut self.chrome {
+            Chrome::Foreign => {}
+            Chrome::Port => {
+                if self.inner.close().await.is_ok() {
+                    let _ = tokio::time::timeout(QUIT, self.inner.wait()).await;
+                }
+            }
+            Chrome::Piped(child) => {
+                // Its answer can get lost, Chrome closes the pipe while it quits.
+                let _ = tokio::time::timeout(QUIT, self.inner.close()).await;
+                let asked = Instant::now();
+                while asked.elapsed() < QUIT && matches!(child.try_wait(), Ok(None)) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
         }
+    }
+}
+
+impl Drop for Browser {
+    /// Ends the connection, a Chrome on the pipe quits with it and is collected in the background.
+    fn drop(&mut self) {
         self.handler.abort();
+        if let Chrome::Piped(mut child) = std::mem::replace(&mut self.chrome, Chrome::Foreign) {
+            std::thread::spawn(move || child.wait());
+        }
     }
 }
 
